@@ -46,21 +46,36 @@ object TodoStore {
         _todos.value = prune(read())
     }
 
-    /** Adds a to-do. Returns null if the text was blank. With [putFirst], pins it to the top. */
-    fun add(text: String, putFirst: Boolean = false): Todo? {
+    data class StepToggleResult(val previousSteps: String?, val completedParent: Boolean)
+
+    private fun topOrder(list: List<Todo>): Double =
+        (list.active().minOfOrNull { it.effectiveOrder() } ?: ORDER_STEP) - ORDER_STEP
+
+    private fun bottomOrder(list: List<Todo>): Double =
+        (list.active().maxOfOrNull { it.effectiveOrder() } ?: 0.0) + ORDER_STEP
+
+    /** Adds a to-do. Returns null if the text was blank. Manual adds land at the bottom; [putFirst] lands on top. */
+    fun add(text: String, putFirst: Boolean = false, steps: String? = null): Todo? {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty()) return null
+        val cleanSteps = Checklist.normalizeSteps(steps)
         val now = System.currentTimeMillis()
-        val todo = Todo(
-            UUID.randomUUID().toString(),
-            clean,
-            today(),
-            now,
-            now,
-            pinnedAt = if (putFirst) now else null,
-        )
-        update { it + todo }
-        return todo
+        var created: Todo? = null
+        update { list ->
+            val order = if (putFirst) topOrder(list) else bottomOrder(list)
+            val todo = Todo(
+                id = UUID.randomUUID().toString(),
+                text = clean,
+                day = today(),
+                createdAt = now,
+                updatedAt = now,
+                order = order,
+                steps = cleanSteps,
+            )
+            created = todo
+            list + todo
+        }
+        return created
     }
 
     fun find(id: String): Todo? = _todos.value.firstOrNull { it.id == id }
@@ -69,6 +84,55 @@ object TodoStore {
     fun rename(id: String, text: String) {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         if (clean.isNotEmpty()) edit(id) { it.copy(text = clean, updatedAt = System.currentTimeMillis()) }
+    }
+
+    /** Updates a to-do's title and optional checklist sub-steps together. */
+    fun updateContent(id: String, text: String, steps: String?) {
+        val clean = text.trim().replace(Regex("\\s+"), " ")
+        val cleanSteps = Checklist.normalizeSteps(steps)
+        edit(id) { it.copy(text = clean.ifEmpty { it.text }, steps = cleanSteps) }
+    }
+
+    /**
+     * Toggles one checklist sub-step on [id], dropping ticked sub-steps to the bottom.
+     * When the final sub-step is ticked off, completes the parent to-do automatically.
+     */
+    fun toggleStep(id: String, stepIndex: Int): StepToggleResult? {
+        var result: StepToggleResult? = null
+        val now = System.currentTimeMillis()
+        update { list ->
+            list.map { todo ->
+                if (todo.id != id) return@map todo
+                val raw = todo.steps ?: return@map todo
+                val lines = Checklist.parse(raw)
+                // Map the visible item index among NoteLine.Item entries to its position in lines.
+                var seen = 0
+                val lineIdx = lines.indexOfFirst { line ->
+                    if (line is NoteLine.Item && line.text.isNotBlank()) {
+                        val match = seen == stepIndex
+                        seen++
+                        match
+                    } else false
+                }
+                if (lineIdx < 0) return@map todo
+                val toggled = Checklist.toggle(lines, lineIdx)
+                val formatted = Checklist.format(toggled).takeIf { it.isNotBlank() }
+                val items = toggled.filterIsInstance<NoteLine.Item>().filter { it.text.isNotBlank() }
+                val allDone = items.isNotEmpty() && items.all { it.checked }
+                result = StepToggleResult(previousSteps = todo.steps, completedParent = allDone)
+                todo.copy(
+                    steps = formatted,
+                    doneAt = if (allDone) todo.doneAt ?: now else null,
+                    updatedAt = now,
+                )
+            }
+        }
+        return result
+    }
+
+    /** Restores a to-do's exact prior steps (and optionally re-opens it) for lossless Undo. */
+    fun restoreSteps(id: String, steps: String?, markActive: Boolean = false) = edit(id) {
+        it.copy(steps = steps, doneAt = if (markActive) null else it.doneAt)
     }
 
     fun setDone(id: String, done: Boolean) =
@@ -81,33 +145,55 @@ object TodoStore {
 
     fun restore(id: String) = edit(id) { it.copy(deleted = false) }
 
-    /** Adds a to-do created by a routine reminder, pinned to the top with its occurrence metadata. */
-    fun addFromRoutine(text: String, reminderId: String, firedAt: Long): Todo? {
+    /** Adds a to-do created by a routine reminder, at the top with its occurrence metadata and fresh steps. */
+    fun addFromRoutine(text: String, reminderId: String, firedAt: Long, steps: String? = null): Todo? {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty()) return null
+        val freshSteps = Checklist.resetAll(steps)
         val now = System.currentTimeMillis()
-        val todo = Todo(
-            UUID.randomUUID().toString(),
-            clean,
-            today(),
-            now,
-            now,
-            pinnedAt = now,
-            reminderId = reminderId,
-            firedAt = firedAt,
-        )
-        update { it + todo }
-        return todo
+        var created: Todo? = null
+        update { list ->
+            val todo = Todo(
+                id = UUID.randomUUID().toString(),
+                text = clean,
+                day = today(),
+                createdAt = now,
+                updatedAt = now,
+                reminderId = reminderId,
+                firedAt = firedAt,
+                order = topOrder(list),
+                steps = freshSteps,
+            )
+            created = todo
+            list + todo
+        }
+        return created
     }
 
     /** Attaches routine metadata to a reused open to-do (keeping any older [firedAt]) and puts it first. */
-    fun attachRoutine(id: String, reminderId: String, firedAt: Long) = edit(id) {
-        it.copy(
-            pinnedAt = System.currentTimeMillis(),
-            reminderId = it.reminderId ?: reminderId,
-            firedAt = it.firedAt ?: firedAt,
-        )
+    fun attachRoutine(id: String, reminderId: String, firedAt: Long, steps: String? = null) {
+        val freshSteps = Checklist.resetAll(steps)
+        val now = System.currentTimeMillis()
+        update { list ->
+            val top = topOrder(list)
+            list.map {
+                if (it.id == id) {
+                    it.copy(
+                        order = top,
+                        pinnedAt = null,
+                        reminderId = it.reminderId ?: reminderId,
+                        firedAt = it.firedAt ?: firedAt,
+                        steps = it.steps ?: freshSteps,
+                        updatedAt = now,
+                    )
+                } else it
+            }
+        }
     }
+
+    /** Stamps a fresh unchecked copy of an on-demand or scheduled routine onto the top of the list. */
+    fun startRoutine(reminder: Reminder): Todo? =
+        add(reminder.text, putFirst = true, steps = Checklist.resetAll(reminder.steps))
 
     /** Resets the 3-day staleness timer on a to-do. */
     fun keep(id: String) = edit(id) { it.copy(day = today()) }
@@ -121,7 +207,19 @@ object TodoStore {
     }
 
     /** Moves a to-do to the top of the list (and onto the floating pill and notification). */
-    fun putFirst(id: String) = edit(id) { it.copy(pinnedAt = System.currentTimeMillis()) }
+    fun putFirst(id: String) {
+        val now = System.currentTimeMillis()
+        update { list ->
+            val top = topOrder(list)
+            list.map { if (it.id == id) it.copy(order = top, pinnedAt = null, updatedAt = now) else it }
+        }
+    }
+
+    /** Manually places [movedId] between [beforeId] and [afterId] without disturbing neighbors' staleness. */
+    fun reorder(movedId: String, beforeId: String?, afterId: String?) {
+        val now = System.currentTimeMillis()
+        update { list -> reorderBetween(list, movedId, beforeId, afterId, now) }
+    }
 
     fun merge(incoming: List<Todo>) {
         if (incoming.isEmpty()) return

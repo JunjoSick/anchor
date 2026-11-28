@@ -78,4 +78,19 @@ class ChecklistTest {
         assertEquals("☐ Milk \n☐ ", Checklist.formatEditing(editing))
         assertEquals("☐ Milk", Checklist.format(editing))
     }
+
+    @Test fun normalizeResetAndSplitForTodo() {
+        assertNull(Checklist.normalizeSteps("   \n  "))
+        assertEquals("☐ Keys\n☑ Wallet", Checklist.normalizeSteps("Keys\n☑ Wallet\n"))
+        assertEquals("☐ Keys\n☐ Wallet", Checklist.resetAll("☑ Keys\n☑ Wallet"))
+        assertEquals(
+            "Leave for the night" to "☐ Keys\n☐ Wallet",
+            Checklist.splitForTodo("Leave for the night\n☑ Keys\n☐ Wallet"),
+        )
+        assertEquals(
+            "Leave for the night" to "☐ Keys\n☐ Wallet",
+            Checklist.splitForTodo("☐ Leave for the night\n☑ Keys\n☐ Wallet"),
+        )
+        assertEquals("Just a thought" to null, Checklist.splitForTodo("Just a thought\nsecond line"))
+    }
 }

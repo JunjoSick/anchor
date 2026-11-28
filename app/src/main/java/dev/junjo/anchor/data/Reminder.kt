@@ -48,8 +48,19 @@ data class Reminder(
     val startAt: Long = 0,
     /** Goes off once, at [startAt] ("remind me in 40 minutes"), instead of repeating. */
     val once: Boolean = false,
+    /** Optional checklist sub-steps stamped fresh (unchecked) onto the to-do when this routine fires or starts. */
+    val steps: String? = null,
+    /** On-demand routine template (no clock schedule; started manually with ▶). */
+    val onDemand: Boolean = false,
 ) {
-    val repeatsByInterval: Boolean get() = !once && everyMinutes > 0
+    val repeatsByInterval: Boolean get() = !once && !onDemand && everyMinutes > 0
+
+    val stepCount: Int
+        get() = steps?.let {
+            Checklist.parse(it).filterIsInstance<NoteLine.Item>().count { item -> item.text.isNotBlank() }
+        } ?: 0
+
+    val hasSteps: Boolean get() = stepCount > 0
 
     /** A one-off that has already gone off: no longer shown in the list. */
     fun isPast(now: Long = System.currentTimeMillis()) = once && startAt <= now
@@ -60,12 +71,17 @@ data class Reminder(
         get() = LocalTime.of(hour, minute).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
 
     val daysText: String
-        get() = if (once) "Once" else if (repeatsByInterval) "${intervalText(everyMinutes)}, from $timeText" else when (days) {
-            ALL_DAYS -> "Every day"
-            WEEKDAYS -> "Weekdays"
-            WEEKEND -> "Weekends"
-            0 -> "No days picked"
-            else -> DayOfWeek.entries.filter { isOn(it) }.joinToString(", ") { SHORT_NAMES[it.value - 1] }
+        get() = when {
+            onDemand -> "On demand"
+            once -> "Once"
+            repeatsByInterval -> "${intervalText(everyMinutes)}, from $timeText"
+            else -> when (days) {
+                ALL_DAYS -> "Every day"
+                WEEKDAYS -> "Weekdays"
+                WEEKEND -> "Weekends"
+                0 -> "No days picked"
+                else -> DayOfWeek.entries.filter { isOn(it) }.joinToString(", ") { SHORT_NAMES[it.value - 1] }
+            }
         }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -83,6 +99,8 @@ data class Reminder(
         put("everyMinutes", everyMinutes)
         put("startAt", startAt)
         put("once", once)
+        if (!steps.isNullOrBlank()) put("steps", steps)
+        if (onDemand) put("onDemand", true)
     }
 
     companion object {
@@ -91,18 +109,40 @@ data class Reminder(
         const val WEEKEND = 0b1100000
         val SHORT_NAMES = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
-        fun new(text: String, hour: Int, minute: Int, days: Int, addAsGoal: Boolean): Reminder {
+        fun new(text: String, hour: Int, minute: Int, days: Int, addAsGoal: Boolean, steps: String? = null): Reminder {
             val now = System.currentTimeMillis()
-            return Reminder(UUID.randomUUID().toString(), text, hour, minute, days, true, addAsGoal, now, now)
+            return Reminder(
+                UUID.randomUUID().toString(), text, hour, minute, days, true, addAsGoal, now, now,
+                steps = Checklist.resetAll(steps),
+            )
+        }
+
+        /** An unscheduled reusable checklist/routine template started on demand with ▶. */
+        fun onDemand(text: String, steps: String? = null): Reminder {
+            val now = System.currentTimeMillis()
+            return Reminder(
+                id = UUID.randomUUID().toString(),
+                text = text.trim(),
+                hour = 9,
+                minute = 0,
+                days = 0,
+                enabled = true,
+                addAsGoal = true,
+                createdAt = now,
+                updatedAt = now,
+                steps = Checklist.resetAll(steps),
+                onDemand = true,
+            )
         }
 
         /** A one-off reminder at [at]. It still lands on the goal list when it goes off. */
-        fun once(text: String, at: Long, alarm: Boolean): Reminder {
+        fun once(text: String, at: Long, alarm: Boolean, steps: String? = null): Reminder {
             val now = System.currentTimeMillis()
             val time = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault())
             return Reminder(
                 UUID.randomUUID().toString(), text.trim(), time.hour, time.minute, days = 0,
                 createdAt = now, updatedAt = now, alarm = alarm, startAt = at, once = true,
+                steps = Checklist.normalizeSteps(steps),
             )
         }
 
@@ -142,6 +182,8 @@ data class Reminder(
             everyMinutes = o.optInt("everyMinutes", 0),
             startAt = o.optLong("startAt", 0),
             once = o.optBoolean("once", false),
+            steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
+            onDemand = o.optBoolean("onDemand", false),
         )
 
         const val DAY_MINUTES = 24 * 60
@@ -202,6 +244,10 @@ object ReminderStore {
         list.filter { !it.deleted && it.enabled && it.once && it.startAt > now && it.startAt <= now + COMING_UP_WINDOW_MS }
             .sortedBy { it.startAt }
             .take(COMING_UP_LIMIT)
+
+    /** Reusable on-demand routine templates (no clock schedule), oldest first. */
+    fun onDemandRoutines(list: List<Reminder> = _reminders.value): List<Reminder> =
+        list.filter { !it.deleted && it.onDemand }.sortedBy { it.createdAt }
 
     /** Adds the reminder, or replaces the one with the same id. */
     fun save(reminder: Reminder) {

@@ -156,8 +156,8 @@ fun NotesScreen(onBack: () -> Unit) {
                 note = note,
                 onMakeTodo = { text ->
                     if (text.trim() != note.text) NoteStore.edit(note.id, text)
-                    val first = Checklist.firstCleanLine(text)
-                    val todo = first?.let { TodoStore.add(it) }
+                    val split = Checklist.splitForTodo(text)
+                    val todo = split?.let { (title, subSteps) -> TodoStore.add(title, steps = subSteps) }
                     editingNoteId = null
                     offerUndo("Added to your list") { todo?.let { TodoStore.delete(it.id) } }
                 },

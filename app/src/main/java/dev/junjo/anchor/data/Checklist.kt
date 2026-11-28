@@ -127,4 +127,51 @@ object Checklist {
         val remaining = items.count { !it.checked }
         return ChecklistSummary(headline = headline, remaining = remaining, total = items.size)
     }
+
+    /** Normalizes checklist sub-steps (plain lines become unchecked items). Returns null when empty. */
+    fun normalizeSteps(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val items = parse(raw).mapNotNull { line ->
+            val clean = when (line) {
+                is NoteLine.Plain -> line.text.trim()
+                is NoteLine.Item -> line.text.trim()
+            }
+            if (clean.isEmpty()) null else NoteLine.Item(clean, checked = (line is NoteLine.Item && line.checked))
+        }
+        return if (items.isEmpty()) null else format(items)
+    }
+
+    /** Copies checklist sub-steps with every box reset to unchecked, for stamping fresh routine runs. */
+    fun resetAll(raw: String?): String? {
+        if (raw.isNullOrBlank()) return null
+        val items = parse(raw).mapNotNull { line ->
+            val clean = when (line) {
+                is NoteLine.Plain -> line.text.trim()
+                is NoteLine.Item -> line.text.trim()
+            }
+            if (clean.isEmpty()) null else NoteLine.Item(clean, checked = false)
+        }
+        return if (items.isEmpty()) null else format(items)
+    }
+
+    /**
+     * Splits a note (plain or checklist) into `(title, uncheckedSteps)` for "Make it a to-do".
+     * Plain header lines become the title with all checklist items underneath; a headerless
+     * checklist uses its first item as the title and the rest as sub-steps.
+     */
+    fun splitForTodo(text: String): Pair<String, String?>? {
+        if (!isChecklist(text)) return firstCleanLine(text)?.let { it to null }
+        val parsed = parse(text)
+        val plains = parsed.filterIsInstance<NoteLine.Plain>().map { it.text.trim() }.filter { it.isNotEmpty() }
+        val items = parsed.filterIsInstance<NoteLine.Item>().map { it.text.trim() }.filter { it.isNotEmpty() }
+        return when {
+            plains.isNotEmpty() && items.isNotEmpty() ->
+                plains.first() to format(items.map { NoteLine.Item(it, checked = false) })
+            items.size > 1 ->
+                items.first() to format(items.drop(1).map { NoteLine.Item(it, checked = false) })
+            items.size == 1 -> items.first() to null
+            plains.isNotEmpty() -> plains.first() to null
+            else -> null
+        }
+    }
 }

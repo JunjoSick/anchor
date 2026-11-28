@@ -8,7 +8,7 @@ class BackupTest {
     @Test fun roundTripPreservesTodosNotesAndReminders() {
         val snapshot = Backup.Snapshot(
             todos = listOf(
-                Todo("g1", "Reply to Sam", "2026-11-22", createdAt = 10, updatedAt = 20, pinnedAt = 15, reminderId = "r1", firedAt = 18),
+                Todo("g1", "Reply to Sam", "2026-11-22", createdAt = 10, updatedAt = 20, pinnedAt = 15, reminderId = "r1", firedAt = 18, order = 1000.0, steps = "☐ Check calendar\n☑ Draft"),
                 Todo("g2", "Done thing", "2026-11-22", createdAt = 5, updatedAt = 30, doneAt = 30),
             ),
             notes = listOf(
@@ -16,6 +16,7 @@ class BackupTest {
             ),
             reminders = listOf(
                 Reminder("r1", "Meds", 8, 30, Reminder.ALL_DAYS, enabled = true, addAsGoal = true, createdAt = 3, updatedAt = 4, alarm = true),
+                Reminder("r2", "Leave for the night", 9, 0, days = 0, enabled = true, addAsGoal = true, createdAt = 5, updatedAt = 6, steps = "☐ Keys\n☐ Wallet", onDemand = true),
             ),
         )
         val json = Backup.toJson(snapshot, exportedAt = 999)

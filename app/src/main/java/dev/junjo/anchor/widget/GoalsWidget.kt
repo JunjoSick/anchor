@@ -49,15 +49,19 @@ import dev.junjo.anchor.MainActivity
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
 import dev.junjo.anchor.clockTime
+import dev.junjo.anchor.data.NoteLine
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
 import dev.junjo.anchor.data.doneToday
 import dev.junjo.anchor.timer.FocusTimer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * The home-screen widget, the main way to see to-dos: always in sight, with no need to remember
- * to open anything. Tap a to-do to tick it off (tap again to undo), + to add one.
+ * to open anything. Tap the circle to tick a to-do off; tap a checklist to-do's text to expand
+ * and tick its sub-steps right from the home screen; tap + to add one.
  *
  * Class names [GoalsWidgetReceiver], [GoalsWidget] and [ToggleGoalAction] stay as they are so
  * existing pinned home-screen widgets survive app updates without disappearing.
@@ -69,8 +73,13 @@ class GoalsWidget : GlanceAppWidget() {
         provideContent {
             val todos by TodoStore.todos.collectAsState()
             val timer by FocusTimer.state.collectAsState()
-            GlanceTheme { WidgetContent(todos, timer) }
+            val expandedIds by expandedTodoIds.collectAsState()
+            GlanceTheme { WidgetContent(todos, timer, expandedIds) }
         }
+    }
+
+    companion object {
+        internal val expandedTodoIds = MutableStateFlow<Set<String>>(emptySet())
     }
 }
 
@@ -79,6 +88,7 @@ class GoalsWidgetReceiver : GlanceAppWidgetReceiver() {
 }
 
 private val GoalIdKey = ActionParameters.Key<String>("goal_id")
+private val StepIndexKey = ActionParameters.Key<Int>("step_index")
 
 class ToggleGoalAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
@@ -86,13 +96,50 @@ class ToggleGoalAction : ActionCallback {
     }
 }
 
+class ToggleExpandTodoAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val id = parameters[GoalIdKey] ?: return
+        GoalsWidget.expandedTodoIds.update { set -> if (id in set) set - id else set + id }
+        Widgets.refresh(context)
+    }
+}
+
+class ToggleStepAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val id = parameters[GoalIdKey] ?: return
+        val idx = parameters[StepIndexKey] ?: return
+        TodoStore.toggleStep(id, idx)
+    }
+}
+
 /** How many ticked-off to-dos stay visible on the widget, as a small win and an easy undo. */
 private const val DONE_SHOWN = 3
 
+private sealed class WidgetRow(val itemId: Long) {
+    class Active(val todo: Todo, val expanded: Boolean) : WidgetRow(stableId("todo", todo.id))
+    class SubStep(val todoId: String, val index: Int, val item: NoteLine.Item) : WidgetRow(stableId("sub", "$todoId#$index"))
+    class Done(val todo: Todo) : WidgetRow(stableId("done", todo.id))
+}
+
+private fun stableId(prefix: String, key: String): Long =
+    (prefix.hashCode().toLong() shl 32) or (key.hashCode().toLong() and 0xffffffffL)
+
 @Composable
-private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State) {
+private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State, expandedIds: Set<String>) {
     val active = todos.active()
     val done = todos.doneToday().take(DONE_SHOWN)
+    val rows = buildList {
+        active.forEach { todo ->
+            val expanded = todo.hasSteps && todo.id in expandedIds
+            add(WidgetRow.Active(todo, expanded))
+            if (expanded) {
+                todo.checklistItems.forEachIndexed { idx, step ->
+                    add(WidgetRow.SubStep(todo.id, idx, step))
+                }
+            }
+        }
+        done.forEach { add(WidgetRow.Done(it)) }
+    }
     // Narrow widgets (like 2×2) move the timer chip onto its own line so the title and + never clip.
     val compact = LocalSize.current.width < 250.dp
     val btnSize = if (compact) 34.dp else 36.dp
@@ -170,8 +217,13 @@ private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State) {
             )
         } else {
             LazyColumn(GlanceModifier.fillMaxWidth().defaultWeight()) {
-                items(active, itemId = { it.id.hashCode().toLong() }) { TodoLine(it, done = false) }
-                items(done, itemId = { "done-${it.id}".hashCode().toLong() }) { TodoLine(it, done = true) }
+                items(rows, itemId = { it.itemId }) { row ->
+                    when (row) {
+                        is WidgetRow.Active -> ActiveTodoLine(row.todo, row.expanded)
+                        is WidgetRow.SubStep -> SubStepLine(row.todoId, row.index, row.item)
+                        is WidgetRow.Done -> DoneTodoLine(row.todo)
+                    }
+                }
             }
         }
     }
@@ -217,28 +269,106 @@ private fun TimerChip(timer: FocusTimer.State, compact: Boolean = false) {
 }
 
 @Composable
-private fun TodoLine(todo: Todo, done: Boolean) {
+private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
+    val progress = todo.stepsProgress
+    val textAction = if (todo.hasSteps) {
+        actionRunCallback<ToggleExpandTodoAction>(actionParametersOf(GoalIdKey to todo.id))
+    } else {
+        actionStartActivity<MainActivity>()
+    }
+    Row(
+        GlanceModifier.fillMaxWidth().padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Dot-only 40dp hit target prevents accidental completions when tapping or scrolling.
+        Box(
+            GlanceModifier
+                .size(40.dp)
+                .cornerRadius(20.dp)
+                .clickable(actionRunCallback<ToggleGoalAction>(actionParametersOf(GoalIdKey to todo.id))),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                ImageProvider(R.drawable.ic_circle),
+                contentDescription = "Mark done",
+                colorFilter = ColorFilter.tint(GlanceTheme.colors.primary),
+                modifier = GlanceModifier.size(22.dp),
+            )
+        }
+        Spacer(GlanceModifier.width(4.dp))
+        Column(
+            GlanceModifier
+                .defaultWeight()
+                .clickable(textAction)
+                .padding(vertical = 4.dp),
+        ) {
+            Text(
+                todo.text,
+                maxLines = if (expanded) 4 else 2,
+                style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp),
+            )
+            if (progress != null) {
+                Text(
+                    if (expanded) "$progress done · tap to fold" else "$progress done · tap for steps",
+                    maxLines = 1,
+                    style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubStepLine(todoId: String, index: Int, item: NoteLine.Item) {
     Row(
         GlanceModifier
             .fillMaxWidth()
-            .padding(vertical = 5.dp)
+            .padding(start = 36.dp, top = 2.dp, bottom = 2.dp)
+            .clickable(actionRunCallback<ToggleStepAction>(actionParametersOf(GoalIdKey to todoId, StepIndexKey to index))),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Image(
+            ImageProvider(if (item.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
+            contentDescription = if (item.checked) "Step done" else "Mark step done",
+            colorFilter = ColorFilter.tint(if (item.checked) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.primary),
+            modifier = GlanceModifier.size(16.dp),
+        )
+        Spacer(GlanceModifier.width(8.dp))
+        Text(
+            item.text,
+            maxLines = 2,
+            style = TextStyle(
+                color = if (item.checked) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.onSurface,
+                fontSize = 13.sp,
+                textDecoration = if (item.checked) TextDecoration.LineThrough else TextDecoration.None,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun DoneTodoLine(todo: Todo) {
+    Row(
+        GlanceModifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp, horizontal = 9.dp)
             .clickable(actionRunCallback<ToggleGoalAction>(actionParametersOf(GoalIdKey to todo.id))),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(
-            ImageProvider(if (done) R.drawable.ic_check_circle else R.drawable.ic_circle),
-            contentDescription = if (done) "Done, tap to undo" else "Tap to mark done",
+            ImageProvider(R.drawable.ic_check_circle),
+            contentDescription = "Done, tap to undo",
             colorFilter = ColorFilter.tint(GlanceTheme.colors.primary),
             modifier = GlanceModifier.size(22.dp),
         )
-        Spacer(GlanceModifier.width(10.dp))
+        Spacer(GlanceModifier.width(12.dp))
         Text(
             todo.text,
             maxLines = 2,
             style = TextStyle(
-                color = if (done) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.onSurface,
+                color = GlanceTheme.colors.onSurfaceVariant,
                 fontSize = 15.sp,
-                textDecoration = if (done) TextDecoration.LineThrough else TextDecoration.None,
+                textDecoration = TextDecoration.LineThrough,
             ),
         )
     }

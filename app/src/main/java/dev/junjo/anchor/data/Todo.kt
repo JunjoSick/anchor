@@ -25,14 +25,41 @@ data class Todo(
     val updatedAt: Long,
     val doneAt: Long? = null,
     val deleted: Boolean = false,
-    /** When the user pinned this to-do to the top; most recently pinned comes first. */
+    /** Legacy pin timestamp kept for compatibility with older backups; new ordering uses [order]. */
     val pinnedAt: Long? = null,
     /** The routine reminder that created (or matched) this to-do, if any. */
     val reminderId: String? = null,
     /** When the oldest still-open occurrence of [reminderId] went off. */
     val firedAt: Long? = null,
+    /** Explicit manual sort position (smaller comes first). Null on legacy items falls back to pinnedAt/createdAt. */
+    val order: Double? = null,
+    /** Optional inline checklist sub-steps stored in [Checklist] format (`☐ ` / `☑ ` lines). */
+    val steps: String? = null,
 ) {
     val isActive: Boolean get() = !deleted && doneAt == null
+
+    /** Parsed non-blank checklist sub-steps attached to this to-do. */
+    val checklistItems: List<NoteLine.Item>
+        get() = steps?.let {
+            Checklist.parse(it).filterIsInstance<NoteLine.Item>().filter { item -> item.text.isNotBlank() }
+        }.orEmpty()
+
+    val hasSteps: Boolean get() = checklistItems.isNotEmpty()
+
+    /** Compact progress like "2/5" (done/total), or null when there are no sub-steps. */
+    val stepsProgress: String?
+        get() {
+            val items = checklistItems
+            if (items.isEmpty()) return null
+            return "${items.count { it.checked }}/${items.size}"
+        }
+
+    /** Deterministic sort key unifying explicit [order] with pre-Wave-1 [pinnedAt]/[createdAt]. */
+    internal fun effectiveOrder(): Double = when {
+        order != null -> order
+        pinnedAt != null -> -pinnedAt.toDouble()
+        else -> createdAt.toDouble()
+    }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
@@ -45,6 +72,8 @@ data class Todo(
         if (pinnedAt != null) put("pinnedAt", pinnedAt)
         if (reminderId != null) put("reminderId", reminderId)
         if (firedAt != null) put("firedAt", firedAt)
+        if (order != null) put("order", order)
+        if (!steps.isNullOrBlank()) put("steps", steps)
     }
 
     companion object {
@@ -54,17 +83,23 @@ data class Todo(
             day = o.getString("day"),
             createdAt = o.getLong("createdAt"),
             updatedAt = o.getLong("updatedAt"),
-            doneAt = if (o.has("doneAt")) o.getLong("doneAt") else null,
+            doneAt = if (o.has("doneAt") && !o.isNull("doneAt")) o.getLong("doneAt") else null,
             deleted = o.optBoolean("deleted", false),
-            pinnedAt = if (o.has("pinnedAt")) o.getLong("pinnedAt") else null,
-            reminderId = if (o.has("reminderId")) o.getString("reminderId") else null,
-            firedAt = if (o.has("firedAt")) o.getLong("firedAt") else null,
+            pinnedAt = if (o.has("pinnedAt") && !o.isNull("pinnedAt")) o.getLong("pinnedAt") else null,
+            reminderId = if (o.has("reminderId") && !o.isNull("reminderId")) o.getString("reminderId") else null,
+            firedAt = if (o.has("firedAt") && !o.isNull("firedAt")) o.getLong("firedAt") else null,
+            order = if (o.has("order") && !o.isNull("order")) o.getDouble("order") else null,
+            steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
         )
     }
 }
 
 /** Untouched ordinary to-dos ask "Still on?" after three days. */
 const val STALE_MS = 3L * 24 * 60 * 60 * 1000
+
+/** Spacing between fractional sort positions; wide enough to allow dozens of bisections without rebalancing. */
+const val ORDER_STEP = 1000.0
+internal const val ORDER_MIN_GAP = 1e-6
 
 fun today(): String = LocalDate.now().toString()
 
@@ -73,13 +108,70 @@ fun startOfToday(): Long =
 
 // The views of the list that the screen, widget and notification all share.
 
-/** To-dos still to do: any put first (most recent on top), then the rest in the order added. */
+/** To-dos still to do, in manual sort order (smaller [Todo.order] first; legacy items fall back cleanly). */
 fun List<Todo>.active(): List<Todo> =
-    filter { it.isActive }.sortedWith(compareByDescending<Todo> { it.pinnedAt ?: Long.MIN_VALUE }.thenBy { it.createdAt })
+    filter { it.isActive }.sortedWith(compareBy<Todo> { it.effectiveOrder() }.thenBy { it.createdAt }.thenBy { it.id })
 
-/** To-dos untouched for at least 3 days. Never pinned to-dos and never routine to-dos. */
+/** To-dos untouched for at least 3 days. Never routine to-dos (ordinary #1 to-dos are still checked). */
 fun List<Todo>.stale(now: Long = System.currentTimeMillis()): List<Todo> =
-    active().filter { it.pinnedAt == null && it.reminderId == null && now - it.updatedAt >= STALE_MS }
+    active().filter { it.reminderId == null && now - it.updatedAt >= STALE_MS }
+
+/**
+ * Pure fractional-index reorder: moves [movedId] between [beforeId] and [afterId].
+ * Only [movedId]'s [Todo.updatedAt] is updated; if a gap shrinks below [ORDER_MIN_GAP] (or IEEE-754
+ * precision collapses), active items are rebalanced to multiples of [ORDER_STEP] without touching
+ * neighbors' [Todo.updatedAt] so their 3-day staleness timers stay intact.
+ */
+internal fun reorderBetween(
+    all: List<Todo>,
+    movedId: String,
+    beforeId: String?,
+    afterId: String?,
+    now: Long = System.currentTimeMillis(),
+): List<Todo> {
+    val moved = all.firstOrNull { it.id == movedId && it.isActive } ?: return all
+    if (beforeId == movedId || afterId == movedId) return all
+    val before = beforeId?.let { id -> all.firstOrNull { it.id == id && it.isActive } }
+    val after = afterId?.let { id -> all.firstOrNull { it.id == id && it.isActive } }
+    if (before == null && after == null) return all
+
+    val candidate: Double? = when {
+        before == null && after != null -> after.effectiveOrder() - ORDER_STEP
+        before != null && after == null -> before.effectiveOrder() + ORDER_STEP
+        before != null && after != null -> {
+            val b = before.effectiveOrder()
+            val a = after.effectiveOrder()
+            val gap = a - b
+            val mid = b + gap / 2.0
+            if (gap >= ORDER_MIN_GAP && mid > b && mid < a) mid else null
+        }
+        else -> null
+    }
+
+    if (candidate != null) {
+        return all.map { t ->
+            if (t.id == moved.id) t.copy(order = candidate, pinnedAt = null, updatedAt = now) else t
+        }
+    }
+
+    // Precision gap collapsed or equal keys: place moved in the desired active slot and re-space cleanly.
+    val others = all.active().filterNot { it.id == moved.id }.toMutableList()
+    val insertAt = when {
+        before != null -> (others.indexOfFirst { it.id == before.id } + 1).coerceIn(0, others.size)
+        after != null -> others.indexOfFirst { it.id == after.id }.coerceAtLeast(0)
+        else -> others.size
+    }
+    others.add(insertAt, moved)
+    val newOrders = others.mapIndexed { idx, t -> t.id to (idx + 1) * ORDER_STEP }.toMap()
+    return all.map { t ->
+        val assigned = newOrders[t.id]
+        when {
+            assigned == null -> t
+            t.id == moved.id -> t.copy(order = assigned, pinnedAt = null, updatedAt = now)
+            else -> t.copy(order = assigned, pinnedAt = null)
+        }
+    }
+}
 
 /** Older day-based helper retained for unit tests and compatibility. */
 fun List<Todo>.carriedOver(today: String = today()): List<Todo> = active().filter { it.day < today }

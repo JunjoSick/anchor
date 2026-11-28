@@ -40,11 +40,15 @@ object Reminders {
     const val ACTION_FIRE = "dev.junjo.anchor.reminder.FIRE"
     const val ACTION_SNOOZED = "dev.junjo.anchor.reminder.SNOOZED"
     const val ACTION_SNOOZE = "dev.junjo.anchor.reminder.SNOOZE"
+    const val ACTION_DISMISS = "dev.junjo.anchor.reminder.DISMISS"
     const val ACTION_DONE = "dev.junjo.anchor.reminder.DONE"
     const val ACTION_SILENCE = "dev.junjo.anchor.reminder.SILENCE"
     const val EXTRA_ID = "reminder_id"
     const val EXTRA_GOAL = "goal_id"
+    const val EXTRA_SNOOZE_MINUTES = "snooze_minutes"
+    const val EXTRA_SNOOZE_AT = "snooze_at"
     const val SNOOZE_MINUTES = 10
+    val SNOOZE_PRESETS = listOf(10, 30, 60)
 
     /** Like a clock app, an alarm stops ringing after a while if nobody is there to hear it. */
     private const val RING_FOR_MS = 5 * 60_000L
@@ -62,7 +66,7 @@ object Reminders {
         val am = ctx.getSystemService(AlarmManager::class.java)
         val pi = broadcast(ctx, ACTION_FIRE, r.id, null)
         am.cancel(pi)
-        if (r.deleted || !r.enabled) {
+        if (r.deleted || !r.enabled || r.onDemand) {
             answered(ctx, r.id)
             return
         }
@@ -70,8 +74,9 @@ object Reminders {
         scheduleAlarm(ctx, am, r.alarm, at, pi)
     }
 
-    /** The next time this reminder is due, or null if it never is (no days picked). */
+    /** The next time this reminder is due, or null if it never is (on-demand or no days picked). */
     fun next(r: Reminder, now: ZonedDateTime = ZonedDateTime.now()): Long? = when {
+        r.onDemand -> null
         r.once -> r.startAt.takeIf { it > now.toInstant().toEpochMilli() }
         r.repeatsByInterval -> nextByInterval(r, now)
         else -> nextByDays(r, now)
@@ -119,9 +124,16 @@ object Reminders {
                 answered(ctx, id)
                 val r = ReminderStore.find(id)
                 if (r == null || r.deleted || !r.enabled) return
-                val at = System.currentTimeMillis() + SNOOZE_MINUTES * 60_000L
+                val explicitAt = intent.getLongExtra(EXTRA_SNOOZE_AT, 0L)
+                val mins = intent.getIntExtra(EXTRA_SNOOZE_MINUTES, SNOOZE_MINUTES).coerceAtLeast(1)
+                val now = System.currentTimeMillis()
+                val at = if (explicitAt > now) explicitAt else now + mins * 60_000L
                 saveSnooze(ctx, id, at, goalId)
                 scheduleAlarm(ctx, ctx.getSystemService(AlarmManager::class.java), r.alarm, at, broadcast(ctx, ACTION_SNOOZED, id, goalId))
+            }
+            ACTION_DISMISS -> {
+                // Silences the alarm/notification while keeping the newly added to-do active on the list.
+                answered(ctx, id)
             }
             ACTION_DONE -> {
                 answered(ctx, id)
@@ -182,10 +194,10 @@ object Reminders {
                 val active = TodoStore.todos.value.active()
                 todoId = if (!r.once) {
                     when (val decision = resolveOccurrence(active, r.id, r.text, now)) {
-                        is Occurrence.Create -> TodoStore.addFromRoutine(r.text, decision.reminderId, decision.firedAt)?.id
+                        is Occurrence.Create -> TodoStore.addFromRoutine(r.text, decision.reminderId, decision.firedAt, steps = r.steps)?.id
                         is Occurrence.Reuse -> {
                             if (decision.attachReminderId != null && decision.attachFiredAt != null) {
-                                TodoStore.attachRoutine(decision.todoId, decision.attachReminderId, decision.attachFiredAt)
+                                TodoStore.attachRoutine(decision.todoId, decision.attachReminderId, decision.attachFiredAt, steps = r.steps)
                             } else {
                                 TodoStore.putFirst(decision.todoId)
                             }
@@ -198,7 +210,7 @@ object Reminders {
                         TodoStore.putFirst(existing.id)
                         existing.id
                     } else {
-                        TodoStore.add(r.text, putFirst = true)?.id
+                        TodoStore.add(r.text, putFirst = true, steps = r.steps)?.id
                     }
                 }
             }
@@ -226,7 +238,7 @@ object Reminders {
             .setCategory(if (r.alarm) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
             .setPriority(if (r.alarm) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .addAction(R.drawable.ic_check, if (goal != null) "Done" else "OK", broadcast(ctx, ACTION_DONE, r.id, goal))
+            .addAction(R.drawable.ic_check, if (goal != null) "Got it" else "OK", broadcast(ctx, ACTION_DISMISS, r.id, goal))
             .addAction(R.drawable.ic_timer, "Snooze $SNOOZE_MINUTES min", broadcast(ctx, ACTION_SNOOZE, r.id, goal))
 
         if (r.alarm) {

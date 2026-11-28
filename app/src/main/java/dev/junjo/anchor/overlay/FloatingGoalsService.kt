@@ -52,6 +52,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ButtonDefaults
@@ -83,6 +84,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -903,8 +905,10 @@ private fun Pill(active: List<Todo>, timer: FocusTimer.State, touch: Modifier) {
                             .background(MaterialTheme.colorScheme.primary),
                     )
                     Spacer(Modifier.width(10.dp))
+                    val prefix = if (top.reminderId != null) "🔁 " else ""
+                    val progress = top.stepsProgress?.let { " · $it" }.orEmpty()
                     Text(
-                        if (top.reminderId != null) "🔁 ${top.text}" else top.text,
+                        "$prefix${top.text}$progress",
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1041,42 +1045,104 @@ private fun ExpandedList(
                     modifier = Modifier.padding(8.dp),
                 )
             }
+            var expandedIds by remember { mutableStateOf(emptySet<String>()) }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 active.forEachIndexed { i, todo ->
+                    val isExpanded = todo.id in expandedIds
+                    val items = remember(todo.steps) { todo.checklistItems }
+                    val progress = remember(todo.steps) { todo.stepsProgress }
                     Surface(
                         shape = segmentShape(i, active.size),
                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Row(
-                            Modifier
-                                .clickable {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                    TodoStore.setDone(todo.id, true)
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                // Only tapping the circle completes the to-do; tapping text expands long items & checklists.
+                                Box(
+                                    Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                            TodoStore.setDone(todo.id, true)
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_circle),
+                                        contentDescription = "Mark done",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp),
+                                    )
                                 }
-                                .padding(start = 12.dp, end = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(
-                                painterResource(R.drawable.ic_circle),
-                                contentDescription = "Mark done",
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                todo.text,
-                                style = MaterialTheme.typography.bodyLarge,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f).padding(vertical = 12.dp),
-                            )
-                            IconButton(onClick = { onFocus(todo) }, shapes = IconButtonDefaults.shapes()) {
-                                Icon(
-                                    painterResource(R.drawable.ic_play),
-                                    contentDescription = "Focus on this",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
+                                Column(
+                                    Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable {
+                                            expandedIds = if (isExpanded) expandedIds - todo.id else expandedIds + todo.id
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                                ) {
+                                    Text(
+                                        todo.text,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (progress != null) {
+                                        Text(
+                                            "$progress done",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { onFocus(todo) }, shapes = IconButtonDefaults.shapes()) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_play),
+                                        contentDescription = "Focus on this",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                            }
+                            if (isExpanded && items.isNotEmpty()) {
+                                Column(Modifier.fillMaxWidth().padding(start = 38.dp, end = 10.dp, bottom = 8.dp)) {
+                                    items.forEachIndexed { idx, step ->
+                                        Row(
+                                            Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable {
+                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                                    val res = TodoStore.toggleStep(todo.id, idx)
+                                                    if (res?.completedParent == true) {
+                                                        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                                    }
+                                                }
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Icon(
+                                                painterResource(if (step.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
+                                                contentDescription = if (step.checked) "Step done" else "Mark step done",
+                                                tint = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                step.text,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                                textDecoration = if (step.checked) TextDecoration.LineThrough else TextDecoration.None,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

@@ -8,7 +8,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
@@ -59,10 +61,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -71,6 +75,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -78,6 +83,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -188,6 +194,14 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val listState = rememberLazyListState()
+
+    // In-app long-press-and-drag manual sorting for active to-dos (commits one write on drop).
+    var draggedId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var dragOrder by remember { mutableStateOf<List<Todo>?>(null) }
+    val latestCurrent by rememberUpdatedState(current)
+    val displayedCurrent = dragOrder ?: current
+
     // A list keeps its first visible row in place when one is added above it, which would put a
     // timer started from the focus sheet just out of sight. Bring it into view instead.
     LaunchedEffect(timer.isActive) {
@@ -227,7 +241,86 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     ) { padding ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = { startOffset ->
+                            val list = latestCurrent
+                            if (list.size <= 1) return@detectDragGesturesAfterLongPress
+                            val ids = list.map { it.id }.toSet()
+                            val info = listState.layoutInfo
+                            val y = startOffset.y.toInt() - info.beforeContentPadding
+                            val hit = info.visibleItemsInfo.firstOrNull { item ->
+                                item.key is String && item.key in ids && y in item.offset..(item.offset + item.size)
+                            } ?: return@detectDragGesturesAfterLongPress
+                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                            draggedId = hit.key as String
+                            dragOrder = list
+                            dragOffsetY = 0f
+                        },
+                        onDrag = { change, dragAmount ->
+                            val id = draggedId ?: return@detectDragGesturesAfterLongPress
+                            val local = dragOrder ?: return@detectDragGesturesAfterLongPress
+                            change.consume()
+                            dragOffsetY += dragAmount.y
+                            val layout = listState.layoutInfo
+                            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id }
+                                ?: return@detectDragGesturesAfterLongPress
+                            val idx = local.indexOfFirst { it.id == id }
+                            if (idx < 0) return@detectDragGesturesAfterLongPress
+                            val spacing = layout.mainAxisItemSpacing
+                            val draggedCenter = draggedInfo.offset + dragOffsetY + draggedInfo.size / 2f
+
+                            val nextIdx = (idx + 1).takeIf { it < local.size }
+                            val prevIdx = (idx - 1).takeIf { it >= 0 }
+                            val nextInfo = nextIdx?.let { ni -> layout.visibleItemsInfo.firstOrNull { it.key == local[ni].id } }
+                            val prevInfo = prevIdx?.let { pi -> layout.visibleItemsInfo.firstOrNull { it.key == local[pi].id } }
+
+                            if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
+                                dragOrder = local.toMutableList().apply { add(nextIdx, removeAt(idx)) }
+                                dragOffsetY -= (nextInfo.size + spacing)
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            } else if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
+                                dragOrder = local.toMutableList().apply { add(prevIdx, removeAt(idx)) }
+                                dragOffsetY += (prevInfo.size + spacing)
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+
+                            // Gentle edge auto-scroll when dragging near viewport top or bottom.
+                            val itemTop = draggedInfo.offset + dragOffsetY
+                            val itemBottom = itemTop + draggedInfo.size
+                            val edge = 96f
+                            if (itemBottom > layout.viewportEndOffset - edge) {
+                                scope.launch { listState.scrollBy(18f) }
+                            } else if (itemTop < layout.viewportStartOffset + edge) {
+                                scope.launch { listState.scrollBy(-18f) }
+                            }
+                        },
+                        onDragEnd = {
+                            val id = draggedId
+                            val local = dragOrder
+                            draggedId = null
+                            dragOffsetY = 0f
+                            dragOrder = null
+                            if (id != null && local != null && local.map { it.id } != latestCurrent.map { it.id }) {
+                                val pos = local.indexOfFirst { it.id == id }
+                                if (pos >= 0) {
+                                    TodoStore.reorder(
+                                        movedId = id,
+                                        beforeId = local.getOrNull(pos - 1)?.id,
+                                        afterId = local.getOrNull(pos + 1)?.id,
+                                    )
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            draggedId = null
+                            dragOffsetY = 0f
+                            dragOrder = null
+                        },
+                    )
+                },
             contentPadding = PaddingValues(
                 start = 16.dp,
                 end = 16.dp,
@@ -263,21 +356,41 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
-            if (current.isEmpty() && stale.isEmpty() && comingUp.isEmpty() && notes.isEmpty()) {
+            if (displayedCurrent.isEmpty() && stale.isEmpty() && comingUp.isEmpty() && notes.isEmpty()) {
                 item(key = "empty") { EmptyState(Modifier.animateItem()) }
             }
 
-            itemsIndexed(current, key = { _, t -> t.id }) { i, todo ->
+            itemsIndexed(displayedCurrent, key = { _, t -> t.id }) { i, todo ->
+                val isDragging = todo.id == draggedId
+                val rowModifier = if (isDragging) {
+                    Modifier
+                        .zIndex(1f)
+                        .graphicsLayer {
+                            translationY = dragOffsetY
+                            scaleX = 1.02f
+                            scaleY = 1.02f
+                        }
+                } else {
+                    Modifier.animateItem()
+                }
                 TodoRow(
-                    todo,
+                    todo = todo,
                     refresh = resumes,
-                    shape = segmentShape(i, current.size),
-                    modifier = Modifier.animateItem(),
+                    shape = segmentShape(i, displayedCurrent.size),
+                    elevated = isDragging,
+                    modifier = rowModifier,
                     onDone = { complete(todo) },
                     onFocus = { QuickAddActivity.open(ctx, QuickAddActivity.Kind.FOCUS, todo.text, todo.id) },
-                    onEdit = {
-                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        editingTodoId = todo.id
+                    onEdit = { editingTodoId = todo.id },
+                    onToggleStep = { stepIdx ->
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        val res = TodoStore.toggleStep(todo.id, stepIdx)
+                        if (res?.completedParent == true) {
+                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            offerUndo(DONE_MESSAGES.random()) {
+                                TodoStore.restoreSteps(todo.id, res.previousSteps, markActive = true)
+                            }
+                        }
                     },
                 )
             }
@@ -352,21 +465,33 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     val editingTodo = editingTodoId?.let { id -> todos.firstOrNull { it.id == id && it.isActive } }
     editingTodo?.let { todo ->
         val canPutFirst = active.size > 1 && active.firstOrNull()?.id != todo.id
+        fun saveIfChanged(text: String, steps: String?) {
+            if (text.trim() != todo.text || steps != todo.steps) TodoStore.updateContent(todo.id, text, steps)
+        }
         val extras = buildList {
             if (canPutFirst) {
                 add(
-                    SheetAction("Put first") { text ->
-                        if (text.trim() != todo.text) TodoStore.rename(todo.id, text)
+                    SheetAction("Put first") { text, steps ->
+                        saveIfChanged(text, steps)
                         TodoStore.putFirst(todo.id)
                         editingTodoId = null
                     },
                 )
             }
             add(
-                SheetAction("In&Out") { text ->
-                    if (text.trim() != todo.text) TodoStore.rename(todo.id, text)
+                SheetAction("In&Out") { text, steps ->
+                    saveIfChanged(text, steps)
                     editingTodoId = null
                     QuickAddActivity.open(ctx, QuickAddActivity.Kind.TRIP, text.trim())
+                },
+            )
+            add(
+                SheetAction("Save as routine") { text, steps ->
+                    saveIfChanged(text, steps)
+                    val saved = Reminder.onDemand(text, steps)
+                    ReminderStore.save(saved)
+                    editingTodoId = null
+                    offerUndo("Saved routine “${saved.text}”") { ReminderStore.delete(saved.id) }
                 },
             )
         }
@@ -375,15 +500,17 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 initial = todo.text,
                 multiLine = false,
                 otherLabel = "Remind me…",
-                onOther = { text ->
-                    if (text.trim() != todo.text) TodoStore.rename(todo.id, text)
+                initialSteps = todo.steps,
+                allowSteps = true,
+                onOther = { text, steps ->
+                    saveIfChanged(text, steps)
                     editingTodoId = null
                     remindTodoId = todo.id
                 },
                 extraActions = extras,
                 onDelete = { editingTodoId = null; remove(todo) },
-                onClose = { text ->
-                    if (text.trim() != todo.text) TodoStore.rename(todo.id, text)
+                onClose = { text, steps ->
+                    saveIfChanged(text, steps)
                     editingTodoId = null
                 },
             )
@@ -422,10 +549,10 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
             NoteEditorSheet(
                 note = note,
                 onMakeTodo = { text ->
-                    // Save any edit, keep the note intact, and copy its first line onto the list.
+                    // Save any edit, keep the note intact, and copy it (including checklist steps) onto the list.
                     if (text.trim() != note.text) NoteStore.edit(note.id, text)
-                    val first = Checklist.firstCleanLine(text)
-                    val todo = first?.let { TodoStore.add(it) }
+                    val split = Checklist.splitForTodo(text)
+                    val todo = split?.let { (title, subSteps) -> TodoStore.add(title, steps = subSteps) }
                     editingNoteId = null
                     offerUndo("Added to your list") {
                         todo?.let { TodoStore.delete(it.id) }
@@ -532,48 +659,107 @@ private fun EmptyState(modifier: Modifier = Modifier) {
     }
 }
 
-/** Tap to tick it off, ▶ to focus on it, long-press to change it. */
+/** Tap ○ to tick off, tap text to edit, long-press and drag to sort, ▶ to focus. Always expanded on Home. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun TodoRow(
     todo: Todo,
     refresh: Int,
     shape: androidx.compose.ui.graphics.Shape,
+    elevated: Boolean,
     modifier: Modifier,
     onDone: () -> Unit,
     onFocus: () -> Unit,
     onEdit: () -> Unit,
+    onToggleStep: (Int) -> Unit,
 ) {
     val routineLabel = remember(todo.reminderId, todo.firedAt, refresh) {
         if (todo.reminderId != null && todo.firedAt != null) sinceLabel(todo.firedAt) else null
     }
-    Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
-        Row(
-            Modifier
-                .combinedClickable(onClick = onDone, onLongClick = onEdit, onLongClickLabel = "Change")
-                .padding(start = 16.dp, end = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                painterResource(R.drawable.ic_circle),
-                contentDescription = "Mark done",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(26.dp),
-            )
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f).padding(vertical = if (routineLabel != null) 12.dp else 18.dp)) {
-                Text(todo.text, style = MaterialTheme.typography.bodyLarge)
-                if (routineLabel != null) {
-                    val overdue = routineLabel.startsWith("since ")
-                    Text(
-                        "🔁 $routineLabel",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (overdue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+    val items = remember(todo.steps) { todo.checklistItems }
+    val progress = remember(todo.steps) { todo.stepsProgress }
+    Surface(
+        shape = shape,
+        color = if (elevated) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
+        shadowElevation = if (elevated) 8.dp else 0.dp,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 6.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .clickable(onClick = onDone),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_circle),
+                        contentDescription = "Mark done",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(26.dp),
                     )
                 }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onEdit)
+                        .padding(
+                            start = 4.dp,
+                            end = 6.dp,
+                            top = if (routineLabel != null || items.isNotEmpty()) 12.dp else 16.dp,
+                            bottom = if (items.isNotEmpty()) 6.dp else if (routineLabel != null) 12.dp else 16.dp,
+                        ),
+                ) {
+                    Text(todo.text, style = MaterialTheme.typography.bodyLarge)
+                    if (routineLabel != null || progress != null) {
+                        val overdue = routineLabel?.startsWith("since ") == true
+                        val meta = listOfNotNull(
+                            routineLabel?.let { "🔁 $it" },
+                            progress?.let { "$it done" },
+                        ).joinToString(" · ")
+                        Text(
+                            meta,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (overdue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                IconButton(onClick = onFocus, shapes = IconButtonDefaults.shapes()) {
+                    Icon(painterResource(R.drawable.ic_play), "Focus on this", tint = MaterialTheme.colorScheme.primary)
+                }
             }
-            IconButton(onClick = onFocus, shapes = IconButtonDefaults.shapes()) {
-                Icon(painterResource(R.drawable.ic_play), "Focus on this", tint = MaterialTheme.colorScheme.primary)
+            if (items.isNotEmpty()) {
+                Column(Modifier.fillMaxWidth().padding(start = 46.dp, end = 14.dp, bottom = 10.dp)) {
+                    items.forEachIndexed { idx, step ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onToggleStep(idx) }
+                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painterResource(if (step.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
+                                contentDescription = if (step.checked) "Step done" else "Mark step done",
+                                tint = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                step.text,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                textDecoration = if (step.checked) TextDecoration.LineThrough else TextDecoration.None,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -770,7 +956,7 @@ private fun HideAndRemindSheet(
                 Spacer(Modifier.weight(1f))
                 Button(
                     onClick = {
-                        val reminder = Reminder.once(todo.text, targetAt(), alarm)
+                        val reminder = Reminder.once(todo.text, targetAt(), alarm, steps = todo.steps)
                         ReminderStore.save(reminder)
                         onSaved(reminder, keepOnList)
                     },

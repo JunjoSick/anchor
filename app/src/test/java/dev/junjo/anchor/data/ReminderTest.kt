@@ -1,8 +1,10 @@
 package dev.junjo.anchor.data
 
+import dev.junjo.anchor.reminders.Reminders
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.DayOfWeek
@@ -32,6 +34,19 @@ class ReminderTest {
         assertEquals(r, Reminder.fromJson(JSONObject(r.toJson().toString())))
         val alarm = r.copy(alarm = true, everyMinutes = 2 * Reminder.DAY_MINUTES + 60, startAt = 123_456)
         assertEquals(alarm, Reminder.fromJson(JSONObject(alarm.toJson().toString())))
+        val onDemand = Reminder.onDemand("Leaving for the night", "☑ Keys\n☐ Wallet")
+        assertEquals("☐ Keys\n☐ Wallet", onDemand.steps)
+        assertEquals(onDemand, Reminder.fromJson(JSONObject(onDemand.toJson().toString())))
+    }
+
+    @Test fun onDemandRoutinesNeverScheduleAndStayVisible() {
+        val r = Reminder.onDemand("Leaving for the night", "☐ Keys\n☐ Wallet\n☐ Charger")
+        assertEquals("On demand", r.daysText)
+        assertFalse(r.repeatsByInterval)
+        assertEquals(3, r.stepCount)
+        assertNull(Reminders.next(r))
+        assertEquals(listOf(r.id), ReminderStore.onDemandRoutines(listOf(r, reminder(Reminder.ALL_DAYS))).map { it.id })
+        assertEquals(listOf(r.id), ReminderStore.visible(listOf(r)).map { it.id })
     }
 
     @Test fun intervalDaysText() {

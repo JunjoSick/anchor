@@ -398,7 +398,7 @@ private fun ModeSwitcher(active: CaptureTab, onSelect: (CaptureTab) -> Unit) {
  * - Bottom: consistent right-aligned primary CTA (saves & closes), with rapid-capture / mode
  *   controls cleanly on the left.
  */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun CaptureSheetContent(
     initialTab: CaptureTab,
@@ -412,6 +412,12 @@ private fun CaptureSheetContent(
     var tab by rememberSaveable { mutableStateOf(initialTab) }
     var text by rememberSaveable { mutableStateOf(initialText) }
     var added by rememberSaveable { mutableIntStateOf(0) }
+
+    // To-do checklist & on-demand routines state
+    var todoChecklist by rememberSaveable { mutableStateOf(false) }
+    var todoSteps by rememberSaveable { mutableStateOf("") }
+    val allReminders by ReminderStore.reminders.collectAsState()
+    val onDemandRoutines = remember(allReminders) { ReminderStore.onDemandRoutines(allReminders) }
 
     // Note state
     var checklist by rememberSaveable { mutableStateOf(Checklist.isChecklist(initialText)) }
@@ -467,12 +473,14 @@ private fun CaptureSheetContent(
 
     fun saveTodo(closeAfter: Boolean) {
         if (text.isBlank()) return
-        TodoStore.add(text)
+        val steps = if (todoChecklist) Checklist.toChecklist(todoSteps) else null
+        TodoStore.add(text, steps = steps)
         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         if (closeAfter) {
             onClose()
         } else {
             text = ""
+            todoSteps = ""
             added++
         }
     }
@@ -615,8 +623,9 @@ private fun CaptureSheetContent(
     }
 
     // 3. Mode-specific options gliding smoothly under the input
+    val showTodoExtras = tab == CaptureTab.TODO && (todoChecklist || (text.isBlank() && onDemandRoutines.isNotEmpty()))
     AnimatedVisibility(
-        visible = tab == CaptureTab.REMIND || tab == CaptureTab.FOCUS,
+        visible = showTodoExtras || tab == CaptureTab.REMIND || tab == CaptureTab.FOCUS,
         enter = fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
         exit = fadeOut(spring(stiffness = Spring.StiffnessHigh)) + shrinkVertically(spring(stiffness = Spring.StiffnessMedium)),
     ) {
@@ -627,6 +636,51 @@ private fun CaptureSheetContent(
                 label = "mode-controls",
             ) { shownTab ->
                 when (shownTab) {
+                    CaptureTab.TODO -> {
+                        if (todoChecklist) {
+                            TextField(
+                                value = todoSteps,
+                                onValueChange = { todoSteps = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                placeholder = { Text("Steps, one per line…") },
+                                singleLine = false,
+                                minLines = 2,
+                                maxLines = 6,
+                                shape = RoundedCornerShape(24.dp),
+                                colors = fieldColors,
+                                keyboardOptions = KeyboardOptions(
+                                    capitalization = KeyboardCapitalization.Sentences,
+                                    imeAction = ImeAction.Default,
+                                ),
+                            )
+                        } else if (text.isBlank() && onDemandRoutines.isNotEmpty()) {
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                onDemandRoutines.forEach { routine ->
+                                    AssistChip(
+                                        onClick = {
+                                            TodoStore.startRoutine(routine)
+                                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                            onClose()
+                                        },
+                                        leadingIcon = {
+                                            Icon(
+                                                painterResource(R.drawable.ic_play),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        },
+                                        label = { Text(routine.text, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    )
+                                }
+                            }
+                        } else {
+                            Spacer(Modifier.height(0.dp))
+                        }
+                    }
                     CaptureTab.REMIND -> {
                         val pickedClockLabel = if (atHour >= 0) {
                             LocalTime.of(atHour, atMinute).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
@@ -688,6 +742,40 @@ private fun CaptureSheetContent(
     ) {
         when (tab) {
             CaptureTab.TODO -> {
+                val stepsBg by animateColorAsState(
+                    if (todoChecklist) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                    label = "todo-checklist-bg",
+                )
+                val stepsFg by animateColorAsState(
+                    if (todoChecklist) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                    label = "todo-checklist-fg",
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = stepsBg,
+                    contentColor = stepsFg,
+                    modifier = Modifier
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(50))
+                        .semantics { role = Role.Checkbox; selected = todoChecklist }
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            todoChecklist = !todoChecklist
+                        },
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Icon(
+                            painterResource(if (todoChecklist) R.drawable.ic_check_circle else R.drawable.ic_circle),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Checklist", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    }
+                }
                 SavedCountPill(added)
                 Spacer(Modifier.weight(1f))
                 if (text.isNotBlank()) {

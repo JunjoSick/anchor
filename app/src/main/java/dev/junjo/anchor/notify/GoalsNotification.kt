@@ -51,7 +51,10 @@ object GoalsNotification {
             builder.setContentTitle(if (active.size == 1) "1 to-do" else "${active.size} to-dos")
                 .setContentText(active.joinToString("  ·  ") { it.text })
             val style = NotificationCompat.InboxStyle()
-            active.take(MAX_LINES).forEach { style.addLine("○  ${it.text}") }
+            active.take(MAX_LINES).forEach { todo ->
+                val progress = todo.stepsProgress?.let { " ($it)" }.orEmpty()
+                style.addLine("○  ${todo.text}$progress")
+            }
             if (active.size > MAX_LINES) style.setSummaryText("+${active.size - MAX_LINES} more")
             builder.setStyle(style)
         }

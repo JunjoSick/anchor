@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.junjo.anchor.R
 import dev.junjo.anchor.clockTime
+import dev.junjo.anchor.data.Checklist
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.reminders.Reminders
@@ -74,33 +75,54 @@ import java.time.format.FormatStyle
 
 private val ONCE_PRESETS = listOf(10, 30, 60, 120)
 
-private enum class ScheduleMode { ONCE, DAYS, EVERY }
+private enum class ScheduleMode { ONCE, DAYS, EVERY, ANYTIME }
 
-/** Renders one section of reminders (either Once or Routines). */
+/** Renders one section of reminders (Once, Routines, or On demand). */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 fun LazyListScope.reminderGroup(
     reminders: List<Reminder>,
     refresh: Int = 0,
     onEdit: (Reminder) -> Unit,
+    onStart: ((Reminder) -> Unit)? = null,
 ) {
     itemsIndexed(reminders, key = { _, r -> "reminder-${r.id}" }) { i, r ->
-        ReminderRow(r, segmentShape(i, reminders.size), refresh, Modifier.animateItem(), onEdit = { onEdit(r) })
+        ReminderRow(
+            r,
+            segmentShape(i, reminders.size),
+            refresh,
+            Modifier.animateItem(),
+            onEdit = { onEdit(r) },
+            onStart = if (onStart != null && (r.onDemand || r.hasSteps)) { { onStart(r) } } else null,
+        )
     }
 }
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ReminderRow(r: Reminder, shape: androidx.compose.ui.graphics.Shape, refresh: Int, modifier: Modifier, onEdit: () -> Unit) {
-    val dim = if (r.enabled) 1f else 0.5f
-    val nextLabel = remember(r, refresh) {
-        when {
+private fun ReminderRow(
+    r: Reminder,
+    shape: androidx.compose.ui.graphics.Shape,
+    refresh: Int,
+    modifier: Modifier,
+    onEdit: () -> Unit,
+    onStart: (() -> Unit)? = null,
+) {
+    val dim = if (r.enabled || r.onDemand) 1f else 0.5f
+    val subtitle = remember(r, refresh) {
+        val base = when {
+            r.onDemand -> "On demand"
             r.once -> whenText(r.startAt)
-            else -> Reminders.next(r)?.let { "Next ${whenText(it)}" } ?: r.timeText
+            else -> {
+                val next = Reminders.next(r)?.let { "Next ${whenText(it)}" } ?: r.timeText
+                "$next · ${r.daysText}"
+            }
         }
+        val count = r.stepCount
+        if (count > 0) "$base · $count ${if (count == 1) "step" else "steps"}" else base
     }
     Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
         Row(
-            Modifier.clickable(onClick = onEdit).padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
+            Modifier.clickable(onClick = onEdit).padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -113,7 +135,7 @@ private fun ReminderRow(r: Reminder, shape: androidx.compose.ui.graphics.Shape, 
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    if (r.alarm) {
+                    if (r.alarm && !r.onDemand) {
                         Spacer(Modifier.width(8.dp))
                         Icon(
                             painterResource(R.drawable.ic_bell_ring),
@@ -124,17 +146,23 @@ private fun ReminderRow(r: Reminder, shape: androidx.compose.ui.graphics.Shape, 
                     }
                 }
                 Text(
-                    if (r.once) nextLabel else "$nextLabel · ${r.daysText}",
+                    subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = dim),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(8.dp))
+            if (onStart != null) {
+                FilledTonalIconButton(onClick = onStart, shapes = IconButtonDefaults.shapes()) {
+                    Icon(painterResource(R.drawable.ic_play), contentDescription = "Put on list now")
+                }
+            }
             if (r.once) {
                 TextButton(onClick = { ReminderStore.delete(r.id) }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
-            } else {
+            } else if (!r.onDemand) {
+                if (onStart != null) Spacer(Modifier.width(4.dp))
                 Switch(checked = r.enabled, onCheckedChange = { ReminderStore.save(r.copy(enabled = it)) })
             }
         }
@@ -142,7 +170,7 @@ private fun ReminderRow(r: Reminder, shape: androidx.compose.ui.graphics.Shape, 
 }
 
 /**
- * One sheet for creating or editing any reminder: Once, On days, or Every….
+ * One sheet for creating or editing any reminder or reusable routine: Once, Days, Every…, or Anytime.
  * [initial] is null for a new reminder; [initialText] optionally prefills the name.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
@@ -159,6 +187,7 @@ fun ReminderSheet(
 
     val initialMode = when {
         initial == null -> if (startOnRepeat) ScheduleMode.DAYS else ScheduleMode.ONCE
+        initial.onDemand -> ScheduleMode.ANYTIME
         initial.once -> ScheduleMode.ONCE
         initial.repeatsByInterval -> ScheduleMode.EVERY
         else -> ScheduleMode.DAYS
@@ -166,7 +195,7 @@ fun ReminderSheet(
     var mode by rememberSaveable { mutableStateOf(initialMode) }
     var text by rememberSaveable { mutableStateOf(initial?.text ?: initialText) }
     var days by rememberSaveable {
-        mutableIntStateOf(initial?.takeIf { !it.once && !it.repeatsByInterval }?.days ?: Reminder.ALL_DAYS)
+        mutableIntStateOf(initial?.takeIf { !it.once && !it.onDemand && !it.repeatsByInterval }?.days ?: Reminder.ALL_DAYS)
     }
     var addAsGoal by rememberSaveable { mutableStateOf(initial?.addAsGoal ?: true) }
     // New one-offs ring by default; new routines default quiet; existing reminders keep their setting.
@@ -177,6 +206,9 @@ fun ReminderSheet(
     var everyHours by rememberSaveable {
         mutableIntStateOf(initial?.takeIf { it.repeatsByInterval }?.let { (it.everyMinutes % Reminder.DAY_MINUTES) / 60 } ?: 0)
     }
+    var stepsOn by rememberSaveable { mutableStateOf(!initial?.steps.isNullOrBlank() || initialMode == ScheduleMode.ANYTIME) }
+    var steps by rememberSaveable { mutableStateOf(initial?.steps.orEmpty()) }
+    var pendingStep by rememberSaveable { mutableStateOf("") }
 
     // For Once mode: relative minutes (inMinutes) or explicit clock time (atHour >= 0).
     var inMinutes by rememberSaveable { mutableIntStateOf(30) }
@@ -207,19 +239,43 @@ fun ReminderSheet(
         if (atHour >= 0) Reminder.nextOccurrence(atHour, atMinute, Instant.ofEpochMilli(base).atZone(ZoneId.systemDefault()))
         else base + inMinutes * 60_000L
 
+    fun resolvedSteps(): String? {
+        if (!stepsOn && mode != ScheduleMode.ANYTIME) return null
+        val lines = Checklist.parse(steps)
+        val combined = if (pendingStep.isNotBlank()) Checklist.addItem(lines, pendingStep) else lines
+        return Checklist.resetAll(Checklist.format(combined))
+    }
+
     val everyMinutes = if (mode == ScheduleMode.EVERY) everyDays * Reminder.DAY_MINUTES + everyHours * 60 else 0
     val canSave = text.isNotBlank() && when (mode) {
         ScheduleMode.ONCE -> true
         ScheduleMode.DAYS -> days != 0
         ScheduleMode.EVERY -> everyMinutes > 0
+        ScheduleMode.ANYTIME -> true
     }
 
     /** The reminder as it would be saved now. */
     fun draft(base: Long = System.currentTimeMillis()): Reminder {
+        val cleanSteps = resolvedSteps()
+        if (mode == ScheduleMode.ANYTIME) {
+            val baseReminder = initial ?: Reminder.onDemand(text, cleanSteps)
+            return baseReminder.copy(
+                text = text,
+                days = 0,
+                enabled = true,
+                addAsGoal = true,
+                alarm = false,
+                everyMinutes = 0,
+                startAt = 0,
+                once = false,
+                steps = cleanSteps,
+                onDemand = true,
+            )
+        }
         if (mode == ScheduleMode.ONCE) {
             val target = onceTarget(base)
             val zdt = Instant.ofEpochMilli(target).atZone(ZoneId.systemDefault())
-            val baseReminder = initial ?: Reminder.once(text, target, alarm)
+            val baseReminder = initial ?: Reminder.once(text, target, alarm, cleanSteps)
             return baseReminder.copy(
                 text = text,
                 hour = zdt.hour,
@@ -231,10 +287,12 @@ fun ReminderSheet(
                 everyMinutes = 0,
                 startAt = target,
                 once = true,
+                steps = cleanSteps,
+                onDemand = false,
             )
         }
-        val baseReminder = initial ?: Reminder.new(text, time.hour, time.minute, days, addAsGoal)
-        val sameCycle = initial != null && !initial.once && initial.everyMinutes == everyMinutes &&
+        val baseReminder = initial ?: Reminder.new(text, time.hour, time.minute, days, addAsGoal, cleanSteps)
+        val sameCycle = initial != null && !initial.once && !initial.onDemand && initial.everyMinutes == everyMinutes &&
             initial.hour == time.hour && initial.minute == time.minute
         return baseReminder.copy(
             text = text,
@@ -251,6 +309,8 @@ fun ReminderSheet(
                 else -> Reminder.intervalStart(time.hour, time.minute, everyMinutes)
             },
             once = false,
+            steps = cleanSteps,
+            onDemand = false,
         )
     }
 
@@ -283,7 +343,7 @@ fun ReminderSheet(
                 value = text,
                 onValueChange = { text = it },
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("What to do, e.g. Take meds") },
+                placeholder = { Text(if (mode == ScheduleMode.ANYTIME) "e.g. Leaving for the night" else "What to do, e.g. Take meds") },
                 singleLine = true,
                 shape = RoundedCornerShape(28.dp),
                 colors = TextFieldDefaults.colors(
@@ -297,18 +357,23 @@ fun ReminderSheet(
                 SegmentedButton(
                     selected = mode == ScheduleMode.ONCE,
                     onClick = { mode = ScheduleMode.ONCE },
-                    shape = SegmentedButtonDefaults.itemShape(0, 3),
-                ) { Text("Once", maxLines = 1) }
+                    shape = SegmentedButtonDefaults.itemShape(0, 4),
+                ) { Text("Once", maxLines = 1, overflow = TextOverflow.Clip) }
                 SegmentedButton(
                     selected = mode == ScheduleMode.DAYS,
                     onClick = { mode = ScheduleMode.DAYS },
-                    shape = SegmentedButtonDefaults.itemShape(1, 3),
-                ) { Text("On days", maxLines = 1) }
+                    shape = SegmentedButtonDefaults.itemShape(1, 4),
+                ) { Text("Days", maxLines = 1, overflow = TextOverflow.Clip) }
                 SegmentedButton(
                     selected = mode == ScheduleMode.EVERY,
                     onClick = { mode = ScheduleMode.EVERY },
-                    shape = SegmentedButtonDefaults.itemShape(2, 3),
-                ) { Text("Every…", maxLines = 1) }
+                    shape = SegmentedButtonDefaults.itemShape(2, 4),
+                ) { Text("Every", maxLines = 1, overflow = TextOverflow.Clip) }
+                SegmentedButton(
+                    selected = mode == ScheduleMode.ANYTIME,
+                    onClick = { mode = ScheduleMode.ANYTIME; stepsOn = true },
+                    shape = SegmentedButtonDefaults.itemShape(3, 4),
+                ) { Text("Anytime", maxLines = 1, overflow = TextOverflow.Clip) }
             }
 
             when (mode) {
@@ -372,38 +437,83 @@ fun ReminderSheet(
                         }
                     }
                 }
-            }
-
-            Row(
-                Modifier.fillMaxWidth().clickable { alarm = !alarm }.padding(top = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Ring like an alarm", style = MaterialTheme.typography.titleSmall)
+                ScheduleMode.ANYTIME -> {
                     Text(
-                        "Rings and fills the screen until you tap Done or Snooze, even on silent. For the things you can't miss.",
+                        "No clock schedule — tap ▶ whenever you need a fresh copy on your to-do list.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 12.dp, bottom = 4.dp, start = 4.dp),
                     )
                 }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = alarm, onCheckedChange = { alarm = it })
             }
 
-            Row(
-                Modifier.fillMaxWidth().clickable { addAsGoal = !addAsGoal }.padding(vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Put it on my list", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Stays in the bubble and widget until you tick it off, so it can't get swiped away.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (mode == ScheduleMode.ANYTIME) {
+                Text("Checklist steps", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp, bottom = 4.dp))
+                StepsEditor(
+                    steps = steps,
+                    onStepsChange = { steps = it },
+                    pendingItem = pendingStep,
+                    onPendingItemChange = { pendingStep = it },
+                    interactiveChecks = false,
+                )
+            } else {
+                Row(
+                    Modifier.fillMaxWidth().clickable { stepsOn = !stepsOn }.padding(top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Checklist steps", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Adds fresh unchecked sub-steps onto the to-do each time.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = stepsOn, onCheckedChange = { stepsOn = it })
+                }
+                if (stepsOn) {
+                    Spacer(Modifier.height(4.dp))
+                    StepsEditor(
+                        steps = steps,
+                        onStepsChange = { steps = it },
+                        pendingItem = pendingStep,
+                        onPendingItemChange = { pendingStep = it },
+                        interactiveChecks = false,
                     )
                 }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = addAsGoal, onCheckedChange = { addAsGoal = it })
+
+                Row(
+                    Modifier.fillMaxWidth().clickable { alarm = !alarm }.padding(top = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Ring like an alarm", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Rings and fills the screen until you dismiss or snooze, even on silent. For the things you can't miss.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = alarm, onCheckedChange = { alarm = it })
+                }
+
+                Row(
+                    Modifier.fillMaxWidth().clickable { addAsGoal = !addAsGoal }.padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Put it on my list", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Stays in the bubble and widget until you tick it off, so it can't get swiped away.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Switch(checked = addAsGoal, onCheckedChange = { addAsGoal = it })
+                }
             }
 
             Spacer(Modifier.height(12.dp))

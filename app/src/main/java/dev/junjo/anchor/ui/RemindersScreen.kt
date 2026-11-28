@@ -1,5 +1,6 @@
 package dev.junjo.anchor.ui
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +17,10 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LargeFlexibleTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -24,11 +29,13 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -36,14 +43,18 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
+import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
+import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.reminders.Reminders
+import kotlinx.coroutines.launch
 
-/** One-offs and routines, opened from the bell on To-do. */
+/** One-offs, scheduled routines, and on-demand checklist templates, opened from the bell on To-do. */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun RemindersScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
+    val view = LocalView.current
     val all by ReminderStore.reminders.collectAsStateWithLifecycle()
     // Re-checked when the screen comes back to the front, so past one-offs drop out and
     // "Next …" times stay current.
@@ -53,14 +64,31 @@ fun RemindersScreen(onBack: () -> Unit) {
     val visible = remember(all, resumes) { ReminderStore.visible(all) }
     val onceList = remember(visible) { visible.filter { it.once }.sortedBy { it.startAt } }
     val routines = remember(visible, resumes) {
-        visible.filter { !it.once }
+        visible.filter { !it.once && !it.onDemand }
             .sortedWith(compareBy({ !it.enabled }, { Reminders.next(it) ?: Long.MAX_VALUE }))
     }
+    val onDemand = remember(visible) { visible.filter { it.onDemand }.sortedBy { it.createdAt } }
 
     var sheetOpen by rememberSaveable { mutableStateOf(false) }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     val editing = editingId?.let { id -> all.firstOrNull { it.id == id && !it.deleted } }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    fun startRoutine(r: Reminder) {
+        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        val created = TodoStore.startRoutine(r) ?: return
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            val result = snackbar.showSnackbar(
+                "Added “${r.text}” to your list",
+                actionLabel = "Undo",
+                duration = SnackbarDuration.Short,
+            )
+            if (result == SnackbarResult.ActionPerformed) TodoStore.delete(created.id)
+        }
+    }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -81,6 +109,7 @@ fun RemindersScreen(onBack: () -> Unit) {
                 Icon(painterResource(R.drawable.ic_add), contentDescription = "New reminder")
             }
         },
+        snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -95,8 +124,7 @@ fun RemindersScreen(onBack: () -> Unit) {
             if (visible.isEmpty()) {
                 item(key = "reminders-empty") {
                     Text(
-                        "Once: a call in 40 minutes. Routines: meds, water, bedtime. " +
-                            "When one goes off it lands on your list until you tick it off.",
+                        "Once: a call in 40 minutes. Routines: meds, water, bedtime — or reusable checklists you can start anytime.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.animateItem().padding(horizontal = 8.dp, vertical = 12.dp),
@@ -113,7 +141,27 @@ fun RemindersScreen(onBack: () -> Unit) {
                 item(key = "routines-header") {
                     SectionHeader("Routines", Modifier.animateItem(), topPadding = if (onceList.isEmpty()) 4.dp else 20.dp)
                 }
-                reminderGroup(reminders = routines, refresh = resumes, onEdit = { editingId = it.id; sheetOpen = true })
+                reminderGroup(
+                    reminders = routines,
+                    refresh = resumes,
+                    onEdit = { editingId = it.id; sheetOpen = true },
+                    onStart = ::startRoutine,
+                )
+            }
+            if (onDemand.isNotEmpty()) {
+                item(key = "ondemand-header") {
+                    SectionHeader(
+                        "On demand",
+                        Modifier.animateItem(),
+                        topPadding = if (onceList.isEmpty() && routines.isEmpty()) 4.dp else 20.dp,
+                    )
+                }
+                reminderGroup(
+                    reminders = onDemand,
+                    refresh = resumes,
+                    onEdit = { editingId = it.id; sheetOpen = true },
+                    onStart = ::startRoutine,
+                )
             }
             item(key = "end") { Spacer(Modifier.height(8.dp)) }
         }
