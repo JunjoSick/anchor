@@ -136,7 +136,7 @@ class ToggleExpandTodoAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
         val id = parameters[GoalIdKey] ?: return
         GoalsWidget.expandedTodoIds.update { set -> if (id in set) set - id else set + id }
-        Widgets.refresh(context)
+        GoalsWidget().update(context, glanceId)
     }
 }
 

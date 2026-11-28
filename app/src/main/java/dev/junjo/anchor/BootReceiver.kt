@@ -15,6 +15,8 @@ import dev.junjo.anchor.timer.TimerNotifications
 import dev.junjo.anchor.trip.Trips
 import dev.junjo.anchor.widget.DayRollover
 import dev.junjo.anchor.widget.Widgets
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /**
  * Puts back what a reboot or app update clears (alarms, the pinned notification, the bubble),
@@ -22,34 +24,57 @@ import dev.junjo.anchor.widget.Widgets
  */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        val app = context.applicationContext
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 FocusTimer.restore()
                 Trips.catchUp()
                 Anchors.catchUp()
-                Reminders.scheduleAll(context)
-                CalendarAlerts.scheduleAll(context)
-                Briefings.scheduleEvening(context)
-                Briefings.evaluateEvening(context)
-                CalendarChangeJobService.sync(context)
-                GoalsNotification.update(context)
-                Widgets.refresh(context)
-                FloatingGoals.sync(context)
+                Reminders.scheduleAll(app)
+                CalendarAlerts.scheduleAll(app)
+                Briefings.scheduleEvening(app)
+                GoalsNotification.update(app)
+                FloatingGoals.sync(app)
+                val pending = goAsync()
+                AnchorApp.scope.launch(Dispatchers.IO) {
+                    try {
+                        Briefings.evaluateEvening(app)
+                        CalendarChangeJobService.sync(app, force = true)
+                        DayRollover.scheduleNow(app, force = true)
+                        Widgets.refresh(app)
+                    } finally {
+                        pending.finish()
+                    }
+                }
             }
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
-                Reminders.scheduleAll(context)
-                CalendarAlerts.scheduleAll(context)
-                Briefings.scheduleEvening(context)
-                DayRollover.schedule(context)
-                Widgets.refresh(context)
+                Reminders.scheduleAll(app)
+                CalendarAlerts.scheduleAll(app)
+                Briefings.scheduleEvening(app)
                 val timer = FocusTimer.state.value
                 if (timer.status == FocusTimer.Status.RUNNING || timer.status == FocusTimer.Status.PAUSED) {
-                    TimerNotifications.showRunning(context, timer)
+                    TimerNotifications.showRunning(app, timer)
+                }
+                val pending = goAsync()
+                AnchorApp.scope.launch(Dispatchers.IO) {
+                    try {
+                        DayRollover.scheduleNow(app, force = true)
+                        Widgets.refresh(app)
+                    } finally {
+                        pending.finish()
+                    }
                 }
             }
             DayRollover.ACTION -> {
-                Widgets.refresh(context)
-                DayRollover.schedule(context)
+                val pending = goAsync()
+                AnchorApp.scope.launch(Dispatchers.IO) {
+                    try {
+                        DayRollover.scheduleNow(app, force = true)
+                        Widgets.refresh(app)
+                    } finally {
+                        pending.finish()
+                    }
+                }
             }
         }
     }

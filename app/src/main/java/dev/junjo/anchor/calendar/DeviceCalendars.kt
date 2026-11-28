@@ -11,8 +11,11 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
+import dev.junjo.anchor.AnchorApp
 import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.widget.Widgets
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -175,12 +178,19 @@ object DeviceCalendars {
  */
 class CalendarChangeJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
-        Widgets.refresh(this)
-        CalendarAlerts.scheduleAll(this)
-        // TriggerContentUri jobs are one-shot in Android: re-arm right away while widget & permission are active.
-        sync(this)
-        jobFinished(params, false)
-        return false
+        val app = applicationContext
+        AnchorApp.scope.launch(Dispatchers.IO) {
+            try {
+                CalendarAlerts.scheduleAll(app)
+                Briefings.evaluateEvening(app)
+                Widgets.refresh(app, scheduleBoundary = true)
+                // TriggerContentUri jobs are one-shot in Android: re-arm right away while widget & permission are active.
+                sync(app, force = true)
+            } finally {
+                jobFinished(params, false)
+            }
+        }
+        return true
     }
 
     override fun onStopJob(params: JobParameters?): Boolean = false
@@ -188,12 +198,14 @@ class CalendarChangeJobService : JobService() {
     companion object {
         private const val JOB_ID = 42_100
 
-        fun sync(ctx: Context) {
+        fun sync(ctx: Context, force: Boolean = false) {
             val js = ctx.getSystemService(JobScheduler::class.java) ?: return
             if (!DeviceCalendars.hasPermission(ctx) || !Widgets.isPlaced(ctx)) {
                 js.cancel(JOB_ID)
                 return
             }
+            // Skip redundant cancel+reschedule churn when the TriggerContentUri job is already armed.
+            if (!force && js.getPendingJob(JOB_ID) != null) return
             val info = JobInfo.Builder(JOB_ID, ComponentName(ctx, CalendarChangeJobService::class.java))
                 .addTriggerContentUri(
                     JobInfo.TriggerContentUri(

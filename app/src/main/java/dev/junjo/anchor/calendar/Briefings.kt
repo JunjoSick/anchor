@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.AlarmClock
 import androidx.core.app.NotificationCompat
+import dev.junjo.anchor.AnchorApp
 import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.R
 import dev.junjo.anchor.clockTime
@@ -17,9 +18,11 @@ import dev.junjo.anchor.overlay.FloatingGoals
 import dev.junjo.anchor.reminders.Reminders
 import dev.junjo.anchor.timer.FocusTimer
 import dev.junjo.anchor.widget.Widgets
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
@@ -272,8 +275,16 @@ object Briefings {
 class BriefingReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action == Briefings.ACTION_EVENING) {
-            Briefings.scheduleEvening(context)
-            Briefings.evaluateEvening(context)
+            val app = context.applicationContext
+            Briefings.scheduleEvening(app)
+            val pending = goAsync()
+            AnchorApp.scope.launch(Dispatchers.IO) {
+                try {
+                    Briefings.evaluateEvening(app)
+                } finally {
+                    pending.finish()
+                }
+            }
         }
     }
 }

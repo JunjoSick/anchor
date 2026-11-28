@@ -3,11 +3,14 @@ package dev.junjo.anchor.calendar
 import android.content.Context
 import android.util.AtomicFile
 import android.util.Log
+import dev.junjo.anchor.AnchorApp
 import dev.junjo.anchor.data.Backup
 import dev.junjo.anchor.widget.Widgets
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -264,7 +267,8 @@ object EventStore {
             disk.execute { writeJson(eventsFile, next.map { it.toJson() }) }
         }
         CalendarAlerts.scheduleAll(appContext)
-        Widgets.refresh(appContext)
+        Widgets.refresh(appContext, scheduleBoundary = true)
+        AnchorApp.scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(appContext) }
     }
 
     fun delete(id: String) {
@@ -290,7 +294,8 @@ object EventStore {
             disk.execute { writeJson(eventsFile, next.map { it.toJson() }) }
         }
         CalendarAlerts.scheduleAll(appContext)
-        Widgets.refresh(appContext)
+        Widgets.refresh(appContext, scheduleBoundary = true)
+        AnchorApp.scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(appContext) }
     }
 
     private fun readEvents(): List<CalendarEvent> = try {

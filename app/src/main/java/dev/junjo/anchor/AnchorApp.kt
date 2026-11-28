@@ -17,6 +17,7 @@ import dev.junjo.anchor.widget.DayRollover
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 class AnchorApp : Application() {
     override fun onCreate() {
@@ -39,9 +40,12 @@ class AnchorApp : Application() {
         Reminders.scheduleAll(this)
         CalendarAlerts.scheduleAll(this)
         Briefings.scheduleEvening(this)
-        Briefings.evaluateEvening(this)
-        DayRollover.schedule(this)
-        CalendarChangeJobService.sync(this)
+        // Keep CalendarContract & JobScheduler IPC off the cold-start main thread.
+        scope.launch(Dispatchers.IO) {
+            Briefings.evaluateEvening(this@AnchorApp)
+            DayRollover.scheduleNow(this@AnchorApp, force = true)
+            CalendarChangeJobService.sync(this@AnchorApp)
+        }
     }
 
     companion object {

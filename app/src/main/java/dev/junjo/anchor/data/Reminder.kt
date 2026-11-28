@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.AtomicFile
 import android.util.Log
 import dev.junjo.anchor.reminders.Reminders
+import dev.junjo.anchor.widget.Widgets
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -259,6 +260,7 @@ object ReminderStore {
             disk.execute { write(next) } // Off the main thread, in order; see TodoStore.
         }
         Reminders.schedule(appContext, changed)
+        if (changed.once) Widgets.refresh(appContext, scheduleBoundary = true)
     }
 
     fun delete(id: String) {
@@ -273,6 +275,7 @@ object ReminderStore {
             disk.execute { write(next) }
         }
         Reminders.scheduleAll(appContext)
+        Widgets.refresh(appContext, scheduleBoundary = true)
     }
 
     private fun read(): List<Reminder> = try {

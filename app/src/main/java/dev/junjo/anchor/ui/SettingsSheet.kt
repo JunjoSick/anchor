@@ -40,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -167,8 +168,11 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     var calendarGranted by remember(refresh) { mutableStateOf(DeviceCalendars.hasPermission(ctx)) }
     var calendarsExpanded by remember { mutableStateOf(false) }
     val hiddenCalendars by AppPrefs.hiddenCalendarsFlow.collectAsState()
-    val deviceCalendars = remember(calendarGranted, refresh) {
-        if (calendarGranted) DeviceCalendars.listCalendars(ctx) else emptyList()
+    var deviceCalendars by remember { mutableStateOf<List<dev.junjo.anchor.calendar.DeviceCalendar>>(emptyList()) }
+    LaunchedEffect(calendarGranted, refresh) {
+        deviceCalendars = if (calendarGranted) {
+            withContext(Dispatchers.IO) { DeviceCalendars.listCalendars(ctx) }
+        } else emptyList()
     }
     var morningMins by remember { mutableIntStateOf(AppPrefs.morningBriefingMinutes(ctx)) }
     var eveningMins by remember { mutableIntStateOf(AppPrefs.eveningBriefingMinutes(ctx)) }
@@ -178,8 +182,8 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         calendarGranted = ok || DeviceCalendars.hasPermission(ctx)
         if (calendarGranted) {
             CalendarChangeJobService.sync(ctx)
-            Widgets.refresh(ctx)
-            Briefings.evaluateEvening(ctx)
+            Widgets.refresh(ctx, scheduleBoundary = true)
+            scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
         }
     }
 
@@ -206,7 +210,8 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                             eveningMins = m
                             AppPrefs.setEveningBriefingMinutes(ctx, m)
                             Briefings.scheduleEvening(ctx)
-                            DayRollover.schedule(ctx)
+                            DayRollover.schedule(ctx, force = true)
+                            scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
                         }
                         pickingBriefing = null
                     },
@@ -350,7 +355,8 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                                 .fillMaxWidth()
                                 .clickable {
                                     AppPrefs.setCalendarVisible(ctx, cal.id, !shown)
-                                    Widgets.refresh(ctx)
+                                    Widgets.refresh(ctx, scheduleBoundary = true)
+                                    scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
                                 }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -369,7 +375,8 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                                 checked = shown,
                                 onCheckedChange = {
                                     AppPrefs.setCalendarVisible(ctx, cal.id, it)
-                                    Widgets.refresh(ctx)
+                                    Widgets.refresh(ctx, scheduleBoundary = true)
+                                    scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
                                 },
                             )
                         }

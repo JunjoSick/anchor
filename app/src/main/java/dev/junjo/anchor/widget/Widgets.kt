@@ -16,14 +16,22 @@ import dev.junjo.anchor.calendar.DeviceCalendars
 import dev.junjo.anchor.calendar.EventStore
 import dev.junjo.anchor.calendar.Schedule
 import dev.junjo.anchor.data.ReminderStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
 object Widgets {
-    /** Redraws every goals widget on the home screen. Does nothing if there isn't one. */
-    fun refresh(ctx: Context) {
+    private val refreshLock = Any()
+    private var pendingRefresh: Job? = null
+
+    /**
+     * Redraws every goals widget on the home screen (coalescing rapid bursts like checklist ticks
+     * into one Glance IPC). Does nothing if no widget is placed.
+     */
+    fun refresh(ctx: Context, scheduleBoundary: Boolean = false) {
         val app = ctx.applicationContext
         // Starting a Glance update is not free; skip it when no widget has been placed.
         if (!isPlaced(app)) {
@@ -31,10 +39,14 @@ object Widgets {
             return
         }
         CalendarChangeJobService.sync(app)
-        DayRollover.schedule(app)
-        AnchorApp.scope.launch {
-            runCatching { GoalsWidget().updateAll(app) }
-                .onFailure { Log.w("Widgets", "Widget refresh failed", it) }
+        if (scheduleBoundary) DayRollover.schedule(app)
+        synchronized(refreshLock) {
+            pendingRefresh?.cancel()
+            pendingRefresh = AnchorApp.scope.launch {
+                delay(80L)
+                runCatching { GoalsWidget().updateAll(app) }
+                    .onFailure { Log.w("Widgets", "Widget refresh failed", it) }
+            }
         }
     }
 
@@ -58,12 +70,20 @@ object Widgets {
  */
 object DayRollover {
     const val ACTION = "dev.junjo.anchor.DAY_ROLLOVER"
+    @Volatile private var lastScheduledAt: Long = 0L
 
     /** 5 s after the next local midnight (or the first moment of tomorrow, if a clock change skips midnight). */
     fun nextRun(now: ZonedDateTime = ZonedDateTime.now(ZoneId.systemDefault())): Long =
         now.toLocalDate().plusDays(1).atStartOfDay(now.zone).toInstant().toEpochMilli() + 5_000
 
-    fun schedule(ctx: Context) {
+    /** Computes the next widget boundary on a background IO thread so callers never block the UI thread. */
+    fun schedule(ctx: Context, force: Boolean = false) {
+        val app = ctx.applicationContext
+        AnchorApp.scope.launch(Dispatchers.IO) { scheduleNow(app, force) }
+    }
+
+    /** Synchronous version for callers already running on a background thread (boot/rollover/cold start). */
+    fun scheduleNow(ctx: Context, force: Boolean = false) {
         val am = ctx.getSystemService(AlarmManager::class.java)
         val intent = PendingIntent.getBroadcast(
             ctx,
@@ -71,8 +91,13 @@ object DayRollover {
             Intent(ctx, BootReceiver::class.java).setAction(ACTION),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        am.cancel(intent)
-        if (!Widgets.isPlaced(ctx)) return
+        if (!Widgets.isPlaced(ctx)) {
+            if (lastScheduledAt != 0L || force) {
+                am.cancel(intent)
+                lastScheduledAt = 0L
+            }
+            return
+        }
         val zone = ZoneId.systemDefault()
         val nowZdt = ZonedDateTime.now(zone)
         val nowMs = nowZdt.toInstant().toEpochMilli()
@@ -93,6 +118,9 @@ object DayRollover {
             nextMidnightMs = nextRun(nowZdt),
             nowMs = nowMs,
         )
+        if (!force && at == lastScheduledAt && at > nowMs) return
+        am.cancel(intent)
         am.set(AlarmManager.RTC, at, intent)
+        lastScheduledAt = at
     }
 }
