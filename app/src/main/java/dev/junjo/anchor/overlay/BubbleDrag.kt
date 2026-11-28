@@ -4,10 +4,15 @@ import android.view.MotionEvent
 import android.view.VelocityTracker
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.platform.LocalViewConfiguration
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.hypot
 
 /** What the service does with a drag on the bubble. Distances and speeds are in screen pixels. */
@@ -23,11 +28,13 @@ private class DragState {
     var downX = 0f
     var downY = 0f
     var dragging = false
+    var longPressed = false
+    var longPressJob: Job? = null
     var tracker: VelocityTracker? = null
 }
 
 /**
- * Drag-or-tap handling for the bubble.
+ * Drag-or-tap (and optional long-press) handling for the bubble.
  *
  * The bubble's window moves with the finger, so positions inside the window are useless for
  * dragging: they shift as the window does, which made the bubble jitter and fall short of the
@@ -37,8 +44,17 @@ private class DragState {
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun Modifier.bubbleDrag(gestures: BubbleGestures, onTap: (() -> Unit)? = null): Modifier {
-    val slop = LocalViewConfiguration.current.touchSlop
+fun Modifier.bubbleDrag(
+    gestures: BubbleGestures,
+    onTap: (() -> Unit)? = null,
+    onLongPress: (() -> Unit)? = null,
+): Modifier {
+    val viewConfig = LocalViewConfiguration.current
+    val slop = viewConfig.touchSlop
+    val longPressMs = viewConfig.longPressTimeoutMillis
+    val scope = rememberCoroutineScope()
+    val currentTap = rememberUpdatedState(onTap)
+    val currentLongPress = rememberUpdatedState(onLongPress)
     val s = remember { DragState() }
 
     fun track(e: MotionEvent) {
@@ -55,6 +71,17 @@ fun Modifier.bubbleDrag(gestures: BubbleGestures, onTap: (() -> Unit)? = null): 
                 s.downX = e.rawX
                 s.downY = e.rawY
                 s.dragging = false
+                s.longPressed = false
+                s.longPressJob?.cancel()
+                if (currentLongPress.value != null) {
+                    s.longPressJob = scope.launch {
+                        delay(longPressMs)
+                        if (!s.dragging) {
+                            s.longPressed = true
+                            currentLongPress.value?.invoke()
+                        }
+                    }
+                }
                 s.tracker?.recycle()
                 s.tracker = VelocityTracker.obtain()
                 track(e)
@@ -64,7 +91,8 @@ fun Modifier.bubbleDrag(gestures: BubbleGestures, onTap: (() -> Unit)? = null): 
                 track(e)
                 val dx = e.rawX - s.downX
                 val dy = e.rawY - s.downY
-                if (!s.dragging && hypot(dx, dy) > slop) {
+                if (!s.dragging && !s.longPressed && hypot(dx, dy) > slop) {
+                    s.longPressJob?.cancel()
                     s.dragging = true
                     gestures.onStart()
                 }
@@ -72,21 +100,25 @@ fun Modifier.bubbleDrag(gestures: BubbleGestures, onTap: (() -> Unit)? = null): 
                 true
             }
             MotionEvent.ACTION_UP -> {
+                s.longPressJob?.cancel()
                 track(e)
                 if (s.dragging) {
                     s.tracker?.computeCurrentVelocity(1000)
                     gestures.onEnd(e.rawX - s.downX, e.rawY - s.downY, s.tracker?.xVelocity ?: 0f)
-                } else {
-                    onTap?.invoke()
+                } else if (!s.longPressed) {
+                    currentTap.value?.invoke()
                 }
                 s.dragging = false
+                s.longPressed = false
                 s.tracker?.recycle()
                 s.tracker = null
                 true
             }
             MotionEvent.ACTION_CANCEL -> {
+                s.longPressJob?.cancel()
                 if (s.dragging) gestures.onEnd(e.rawX - s.downX, e.rawY - s.downY, 0f)
                 s.dragging = false
+                s.longPressed = false
                 s.tracker?.recycle()
                 s.tracker = null
                 true

@@ -101,6 +101,14 @@ import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import dev.junjo.anchor.MainActivity
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
+import dev.junjo.anchor.anchor.AnchorMenu
+import dev.junjo.anchor.anchor.AnchorPhase
+import dev.junjo.anchor.anchor.AnchorPill
+import dev.junjo.anchor.anchor.AnchorPolicy
+import dev.junjo.anchor.anchor.AnchorStopCard
+import dev.junjo.anchor.anchor.AnchorToastBar
+import dev.junjo.anchor.anchor.Anchors
+import dev.junjo.anchor.anchor.UsageTracker
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
@@ -146,8 +154,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private lateinit var params: WindowManager.LayoutParams
     private var view: ComposeView? = null
     private var stopView: FrameLayout? = null
+    private var anchorStopView: FrameLayout? = null
 
     private var expanded by mutableStateOf(false)
+    private var showTodoOverAnchor by mutableStateOf(false)
     private var dock by mutableStateOf(Dock.NONE)
     private var maxListHeight by mutableStateOf(480.dp)
     private var dragging = false
@@ -194,6 +204,132 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
         observeTrips()
+        observeAnchors()
+    }
+
+    /**
+     * Watches active Unified Anchors: auto-untucks on AWAY/STOP, runs sparse rolling-cursor
+     * `UsageEvents` polling ONLY while screen is on and an anchor tracks a package, and shows the
+     * Back-blocking `AnchorStopCard` on chain-hop drift, depth-3 warning, or long-away triage.
+     */
+    private fun observeAnchors() {
+        lifecycleScope.launch {
+            var wasAwayOrStop = false
+            Anchors.state.collect { anchor ->
+                val awayOrStop = anchor.isActive && (anchor.phase != AnchorPhase.ON_APP || anchor.needsStopWall)
+                if (awayOrStop && !wasAwayOrStop) {
+                    showList(false)
+                    if (dock != Dock.NONE) {
+                        animator?.cancel()
+                        revealPending = false
+                        view?.alpha = 1f
+                        dock = Dock.NONE
+                        params.x = 0
+                        applyNow()
+                    }
+                }
+                wasAwayOrStop = awayOrStop
+                if (anchor.needsStopWall && !Trips.isActive) {
+                    showList(false)
+                    showAnchorStopCard()
+                } else {
+                    hideAnchorStopCard()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                Anchors.catchUp()
+                Anchors.state.collectLatest { state ->
+                    val initialInterval = AnchorPolicy.pollIntervalMs(state, System.currentTimeMillis())
+                    if (initialInterval <= 0L || !UsageTracker.hasPermission(this@FloatingGoalsService)) return@collectLatest
+                    // Rolling cursor clamped to the last 60s on screen-on resume: catches rapid A -> B -> C hops.
+                    var lastQueryMs = (System.currentTimeMillis() - 60_000L).coerceAtLeast(state.top?.createdAt ?: 0L)
+                    while (true) {
+                        val current = Anchors.state.value
+                        val waitMs = AnchorPolicy.pollIntervalMs(current, System.currentTimeMillis())
+                        if (waitMs <= 0L) return@collectLatest
+                        delay(waitMs)
+                        val now = System.currentTimeMillis()
+                        val events = UsageTracker.queryTransitions(this@FloatingGoalsService, lastQueryMs, now)
+                        lastQueryMs = now
+                        if (events.isNotEmpty()) Anchors.onForegroundEvents(this@FloatingGoalsService, events)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun showAnchorStopCard() {
+        if (anchorStopView != null || !FloatingGoals.canDraw(this)) return
+        val stopParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        val container = BackBlockingContainer(this).apply {
+            setViewTreeLifecycleOwner(this@FloatingGoalsService)
+            setViewTreeSavedStateRegistryOwner(this@FloatingGoalsService)
+            val compose = ComposeView(this@FloatingGoalsService).apply {
+                setContent {
+                    AnchorTheme {
+                        val anchor by Anchors.state.collectAsState()
+                        if (anchor.needsStopWall) {
+                            AnchorStopCard(
+                                state = anchor,
+                                onReturn = {
+                                    // Launch return intent while overlay window is still visible (Android 14+ BAL).
+                                    Anchors.returnToTop(this@FloatingGoalsService)
+                                    hideAnchorStopCard()
+                                },
+                                onAnchorDetour = {
+                                    Anchors.anchorDetour()
+                                    if (!Anchors.state.value.needsStopWall) hideAnchorStopCard()
+                                },
+                                onInAndOut = {
+                                    Anchors.detourToInAndOut(this@FloatingGoalsService)
+                                    hideAnchorStopCard()
+                                },
+                                onStay = {
+                                    Anchors.stayForNow()
+                                    hideAnchorStopCard()
+                                },
+                                onMoveOldestToTodo = {
+                                    Anchors.moveOldestToTodo()
+                                    hideAnchorStopCard()
+                                },
+                                onAckDepth = {
+                                    Anchors.acknowledgeDepthWarning()
+                                    hideAnchorStopCard()
+                                },
+                                onMoveToTodo = {
+                                    Anchors.moveTopToTodo()
+                                    hideAnchorStopCard()
+                                },
+                                onDrop = {
+                                    Anchors.doneTop()
+                                    hideAnchorStopCard()
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            addView(compose, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        runCatching {
+            windowManager.addView(container, stopParams)
+            anchorStopView = container
+        }
+    }
+
+    private fun hideAnchorStopCard() {
+        anchorStopView?.let { runCatching { windowManager.removeView(it) } }
+        anchorStopView = null
     }
 
     /** Watches active In&Out trips: auto-untucks on start, ticks once a second while screen is on, and shows the STOP card. */
@@ -336,6 +472,7 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
      * every single touch in every other app.
      */
     private fun showList(open: Boolean) {
+        if (!open) showTodoOverAnchor = false
         if (expanded == open) return
         expanded = open
         if (!::params.isInitialized) return
@@ -357,7 +494,9 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         }
         if (view == null) addBubble()
         Trips.catchUp()
+        Anchors.catchUp()
         if (Trips.state.value.status == TripStatus.STOP) showStopCard()
+        else if (Anchors.state.value.needsStopWall) showAnchorStopCard()
         syncLifecycleWithScreen()
         return START_STICKY
     }
@@ -366,6 +505,7 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         runCatching { unregisterReceiver(screenReceiver) }
         animator?.cancel()
         hideStopCard()
+        hideAnchorStopCard()
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         view?.let { runCatching { windowManager.removeView(it) } }
         view = null
@@ -454,9 +594,11 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                     }) {
                     Bubble(
                         expanded = expanded,
+                        showTodoOverAnchor = showTodoOverAnchor,
                         dock = dock,
                         maxListHeight = maxListHeight,
                         onExpand = ::showList,
+                        onShowTodoOverAnchor = { showTodoOverAnchor = it },
                         gestures = BubbleGestures(::dragStart, ::dragMove, ::dragEnd),
                         onUntuck = ::untuck,
                         onTuck = { tuck(if (leftX() + width() / 2 > screenWidth() / 2) Dock.RIGHT else Dock.LEFT) },
@@ -467,6 +609,20 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                         onAdd = { kind ->
                             showList(false)
                             QuickAddActivity.open(this@FloatingGoalsService, kind)
+                        },
+                        onQuickAnchor = {
+                            showList(false)
+                            view?.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            Anchors.quickAnchor(this@FloatingGoalsService)
+                        },
+                        onAnchorNote = { anchorId ->
+                            showList(false)
+                            Anchors.dismissToast()
+                            QuickAddActivity.openAnchorNote(this@FloatingGoalsService, anchorId)
+                        },
+                        onAnchorReturn = {
+                            showList(false)
+                            Anchors.returnToTop(this@FloatingGoalsService)
                         },
                         onOpenApp = {
                             showList(false)
@@ -581,9 +737,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val v = view ?: return
         val w = width()
         params.y = clampY(startY + dy.toInt(), height())
+        val blockTuck = Trips.isActive || (Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP)
         if (dock == Dock.NONE) {
-            if (Trips.isActive) {
-                // During an In&Out trip the pill cannot be tucked away: keep it on screen.
+            if (blockTuck) {
+                // During an active In&Out trip or AWAY anchor the breadcrumb pill stays on screen.
                 setLeftX((startLeft + dx.toInt()).coerceIn(0, (screenWidth() - w).coerceAtLeast(0)))
             } else {
                 // Up to 70% may go past an edge while dragging; letting go there tucks it away.
@@ -620,11 +777,12 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val sw = screenWidth()
         val left = leftX()
         val centre = left + w / 2
+        val canTuck = !Trips.isActive && !(Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP)
         when {
-            !Trips.isActive && left < -w * 0.25f -> tuck(Dock.LEFT)
-            !Trips.isActive && left + w > sw + w * 0.25f -> tuck(Dock.RIGHT)
-            !Trips.isActive && vx < -fling && centre < sw * 0.6f -> tuck(Dock.LEFT)
-            !Trips.isActive && vx > fling && centre > sw * 0.4f -> tuck(Dock.RIGHT)
+            canTuck && left < -w * 0.25f -> tuck(Dock.LEFT)
+            canTuck && left + w > sw + w * 0.25f -> tuck(Dock.RIGHT)
+            canTuck && vx < -fling && centre < sw * 0.6f -> tuck(Dock.LEFT)
+            canTuck && vx > fling && centre > sw * 0.4f -> tuck(Dock.RIGHT)
             else -> {
                 // Anchor to the nearer edge, then ease fully back on screen.
                 setAnchor(centre > sw / 2)
@@ -748,14 +906,19 @@ private const val TUCK_NUDGE_INTERVAL_MS = 3 * 60_000L
 @Composable
 private fun Bubble(
     expanded: Boolean,
+    showTodoOverAnchor: Boolean,
     dock: Dock,
     maxListHeight: Dp,
     onExpand: (Boolean) -> Unit,
+    onShowTodoOverAnchor: (Boolean) -> Unit,
     gestures: BubbleGestures,
     onUntuck: () -> Unit,
     onTuck: () -> Unit,
     onFocus: (Todo) -> Unit,
     onAdd: (QuickAddActivity.Kind) -> Unit,
+    onQuickAnchor: () -> Unit,
+    onAnchorNote: (String) -> Unit,
+    onAnchorReturn: () -> Unit,
     onOpenApp: () -> Unit,
     onTripDone: () -> Unit,
     onTripLater: () -> Unit,
@@ -765,6 +928,9 @@ private fun Bubble(
     val timer by FocusTimer.state.collectAsState()
     val trip by Trips.state.collectAsState()
     val tripFlash by Trips.flashSerial.collectAsState()
+    val anchor by Anchors.state.collectAsState()
+    val anchorFlash by Anchors.flashSerial.collectAsState()
+    val anchorToast by Anchors.toast.collectAsState()
     val nudge by AppPrefs.bubbleNudgeFlow.collectAsState()
     val active = todos.active()
 
@@ -783,25 +949,65 @@ private fun Bubble(
                 )
             }
         }
-        dock != Dock.NONE -> EdgeTab(dock, active, timer, nudge, Modifier.bubbleDrag(gestures, onTap = onUntuck))
+        anchor.isActive && !showTodoOverAnchor && !(dock != Dock.NONE && anchor.phase == AnchorPhase.ON_APP) -> {
+            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (expanded) {
+                    AnchorMenu(
+                        state = anchor,
+                        drag = Modifier.bubbleDrag(gestures),
+                        onReturn = onAnchorReturn,
+                        onDone = { onExpand(false); Anchors.doneTop() },
+                        onAddNote = onAnchorNote,
+                        onMoveToTodo = { onExpand(false); Anchors.moveTopToTodo() },
+                        onAnchorNew = { onAdd(QuickAddActivity.Kind.ANCHOR) },
+                        onShowTodos = { onShowTodoOverAnchor(true) },
+                        onDropAll = { onExpand(false); Anchors.dropAll() },
+                    )
+                } else {
+                    AnchorPill(
+                        state = anchor,
+                        flashSerial = anchorFlash,
+                        touch = Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
+                        onReturn = onAnchorReturn,
+                    )
+                    anchorToast?.let { toast ->
+                        AnchorToastBar(
+                            toast = toast,
+                            onAddNote = onAnchorNote,
+                            onSwitchTarget = { id, pkg, label -> Anchors.switchAnchorTarget(id, pkg, label) },
+                            onUndo = { id -> Anchors.dropById(id) },
+                            onDismiss = { Anchors.dismissToast() },
+                        )
+                    }
+                }
+            }
+        }
+        dock != Dock.NONE -> EdgeTab(
+            dock,
+            active,
+            timer,
+            anchor.isActive,
+            nudge,
+            Modifier.bubbleDrag(gestures, onTap = onUntuck, onLongPress = onQuickAnchor),
+        )
         // Padding leaves room for the shadow inside the overlay window.
         expanded -> Box(Modifier.padding(8.dp)) {
-            ExpandedList(active, timer, maxListHeight, Modifier.bubbleDrag(gestures), onFocus, onAdd, onOpenApp, onTuck)
+            ExpandedList(active, timer, maxListHeight, Modifier.bubbleDrag(gestures), onFocus, onAdd, onQuickAnchor, onOpenApp, onTuck)
         }
         else -> Box(Modifier.padding(8.dp)) {
             Pill(
                 active,
                 timer,
-                Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }),
+                Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
             )
         }
     }
 }
 
-/** The tucked-away bubble: a slim tab on the screen edge, still showing the count or the timer. */
+/** The tucked-away bubble: a slim tab on the screen edge, still showing the count, anchor or timer. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun EdgeTab(side: Dock, active: List<Todo>, timer: FocusTimer.State, nudge: Boolean, touch: Modifier) {
+private fun EdgeTab(side: Dock, active: List<Todo>, timer: FocusTimer.State, hasAnchor: Boolean, nudge: Boolean, touch: Modifier) {
     // The tab only shows a small disc, which changes visibly far less often than once a second.
     val now = rememberNow(
         active = timer.status == Status.RUNNING,
@@ -846,6 +1052,7 @@ private fun EdgeTab(side: Dock, active: List<Todo>, timer: FocusTimer.State, nud
                     val fraction = if (timer.totalMs > 0) timer.remaining(now).toFloat() / timer.totalMs else 0f
                     TimerDisc(fraction, Modifier.size(18.dp), ready = timer.phase == FocusTimer.Phase.READY)
                 }
+                hasAnchor -> Icon(painterResource(R.drawable.ic_anchor), contentDescription = "Anchored", modifier = Modifier.size(16.dp))
                 active.isNotEmpty() -> Text("${active.size}", style = MaterialTheme.typography.titleSmallEmphasized)
             }
             Icon(
@@ -941,6 +1148,7 @@ private fun ExpandedList(
     drag: Modifier,
     onFocus: (Todo) -> Unit,
     onAdd: (QuickAddActivity.Kind) -> Unit,
+    onQuickAnchor: () -> Unit,
     onOpenApp: () -> Unit,
     onTuck: () -> Unit,
 ) {
@@ -1151,8 +1359,8 @@ private fun ExpandedList(
             }
 
             Spacer(Modifier.height(8.dp))
-            val actionPad = PaddingValues(horizontal = 8.dp)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            val actionPad = PaddingValues(horizontal = 6.dp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 FilledTonalButton(
                     onClick = { onAdd(QuickAddActivity.Kind.TODO) },
                     contentPadding = actionPad,
@@ -1160,7 +1368,7 @@ private fun ExpandedList(
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(3.dp))
                     Text("Add", maxLines = 1)
                 }
                 FilledTonalButton(
@@ -1170,8 +1378,16 @@ private fun ExpandedList(
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(painterResource(R.drawable.ic_note), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(3.dp))
                     Text("Note", maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = onQuickAnchor,
+                    contentPadding = actionPad,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(painterResource(R.drawable.ic_anchor), contentDescription = "Anchor here", modifier = Modifier.size(16.dp))
                 }
                 FilledTonalButton(
                     onClick = { onAdd(QuickAddActivity.Kind.TRIP) },
@@ -1180,7 +1396,7 @@ private fun ExpandedList(
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(painterResource(R.drawable.ic_trip), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
+                    Spacer(Modifier.width(3.dp))
                     Text("In&Out", maxLines = 1)
                 }
             }

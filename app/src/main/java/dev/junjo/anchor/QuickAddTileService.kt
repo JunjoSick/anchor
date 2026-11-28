@@ -40,3 +40,8 @@ class NoteTileService : QuickAddTileService() {
 class TripTileService : QuickAddTileService() {
     override val action: String = QuickAddActivity.ACTION_TRIP
 }
+
+/** A 1-tap "Anchor" checkpoint button in Quick Settings. */
+class AnchorTileService : QuickAddTileService() {
+    override val action: String = QuickAddActivity.ACTION_ANCHOR_QUICK
+}

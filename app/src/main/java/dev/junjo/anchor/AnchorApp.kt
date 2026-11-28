@@ -1,6 +1,7 @@
 package dev.junjo.anchor
 
 import android.app.Application
+import dev.junjo.anchor.anchor.Anchors
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.NoteStore
 import dev.junjo.anchor.data.ReminderStore
@@ -25,6 +26,8 @@ class AnchorApp : Application() {
         FocusTimer.catchUp()
         Trips.init(this)
         Trips.catchUp()
+        Anchors.init(this)
+        Anchors.catchUp()
         ReminderStore.init(this)
         NoteStore.init(this)
         // Cheap, and makes sure no reminder is ever left without its alarm.

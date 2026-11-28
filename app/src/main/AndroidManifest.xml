@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Timers must ring on time. USE_EXACT_ALARM is granted at install on Android 13+;
@@ -19,6 +20,10 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <!-- Optional local-only permission for 1-tap Anchor app capture and anti-chain-hop drift detection. -->
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 
     <application
         android:name=".AnchorApp"
@@ -140,11 +145,47 @@
             </intent-filter>
         </service>
 
+        <activity
+            android:name=".anchor.AnchorShareActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/share_anchor_label"
+            android:launchMode="singleTask"
+            android:screenOrientation="behind"
+            android:taskAffinity=""
+            android:theme="@style/Theme.Anchor.Translucent">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+
+        <receiver
+            android:name=".anchor.AnchorNudgeReceiver"
+            android:exported="false" />
+
         <service
             android:name=".TripTileService"
             android:exported="true"
             android:icon="@drawable/ic_trip"
             android:label="@string/trip_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <service
+            android:name=".AnchorTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_anchor"
+            android:label="@string/anchor_tile_label"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />

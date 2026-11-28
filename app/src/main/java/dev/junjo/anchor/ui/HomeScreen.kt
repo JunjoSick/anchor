@@ -90,6 +90,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
+import dev.junjo.anchor.anchor.AnchorPhase
+import dev.junjo.anchor.anchor.AnchorPolicy
+import dev.junjo.anchor.anchor.AnchorState
+import dev.junjo.anchor.anchor.AnchorThumbnail
+import dev.junjo.anchor.anchor.Anchors
 import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.data.Checklist
 import dev.junjo.anchor.data.NoteStore
@@ -132,6 +137,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     val allNotes by NoteStore.notes.collectAsStateWithLifecycle()
     val allReminders by ReminderStore.reminders.collectAsStateWithLifecycle()
     val timer by FocusTimer.state.collectAsStateWithLifecycle()
+    val anchor by Anchors.state.collectAsStateWithLifecycle()
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var editingTodoId by rememberSaveable { mutableStateOf<String?>(null) }
     var remindTodoId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -332,6 +338,18 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
         ) {
             if (timer.isActive) {
                 item(key = "timer") { TimerCard(timer, Modifier.animateItem().padding(bottom = 16.dp)) }
+            }
+
+            if (anchor.isActive) {
+                item(key = "anchor") {
+                    AnchorHomeCard(
+                        state = anchor,
+                        modifier = Modifier.animateItem().padding(bottom = 16.dp),
+                        onReturn = { Anchors.returnToTop(ctx) },
+                        onDone = { Anchors.doneTop() },
+                        onMoveToTodo = { Anchors.moveTopToTodo() },
+                    )
+                }
             }
 
             item(key = "setup") {
@@ -827,6 +845,73 @@ private fun DoneRow(todo: Todo, shape: androidx.compose.ui.graphics.Shape, modif
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textDecoration = TextDecoration.LineThrough,
             )
+        }
+    }
+}
+
+/** Compact card showing an active Anchor / Checkpoint stack on Home. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun AnchorHomeCard(
+    state: AnchorState,
+    modifier: Modifier,
+    onReturn: () -> Unit,
+    onDone: () -> Unit,
+    onMoveToTodo: () -> Unit,
+) {
+    val top = state.top ?: return
+    val away = state.phase != AnchorPhase.ON_APP
+    val now = rememberNow(active = away, periodMs = 60_000L)
+    val awayLabel = if (away) AnchorPolicy.formatAwayMinutes(top.leftAt ?: top.createdAt, now) else "active"
+
+    Surface(
+        modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+    ) {
+        Column(Modifier.padding(18.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_anchor), contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (state.depth > 1) "Anchored · ${state.depth} layers" else "Anchored · $awayLabel",
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onMoveToTodo, shapes = ButtonDefaults.shapes()) { Text("To-do") }
+            }
+            Text(
+                top.displayTitle,
+                style = MaterialTheme.typography.titleLargeEmphasized,
+                modifier = Modifier.padding(top = 2.dp),
+            )
+            if (state.stack.size > 1) {
+                Text(
+                    state.stack.joinToString(" → ") { it.label },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (top.isImageUri && !top.uri.isNullOrBlank()) {
+                Spacer(Modifier.height(10.dp))
+                AnchorThumbnail(top.uri, Modifier.fillMaxWidth().height(120.dp))
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onReturn, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) {
+                    Icon(painterResource(R.drawable.ic_return), contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (top.packageName != null || !top.uri.isNullOrBlank()) "Back" else "Done",
+                        maxLines = 1,
+                    )
+                }
+                FilledTonalButton(onClick = onDone, shapes = ButtonDefaults.shapes()) {
+                    Text("✓ Done")
+                }
+            }
         }
     }
 }

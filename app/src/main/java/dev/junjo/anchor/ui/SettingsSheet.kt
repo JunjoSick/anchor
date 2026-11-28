@@ -43,11 +43,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
+import dev.junjo.anchor.AnchorTileService
 import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.NoteTileService
 import dev.junjo.anchor.QuickAddTileService
 import dev.junjo.anchor.R
 import dev.junjo.anchor.TripTileService
+import dev.junjo.anchor.anchor.UsageTracker
 import dev.junjo.anchor.data.Backup
 import dev.junjo.anchor.data.today
 import dev.junjo.anchor.notify.Notifications
@@ -141,6 +143,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     var goalsNotification by remember { mutableStateOf(AppPrefs.goalsNotification(ctx)) }
     var bubble by remember(refresh) { mutableStateOf(FloatingGoals.isOn(ctx)) }
     var bubbleNudge by remember { mutableStateOf(AppPrefs.bubbleNudge(ctx)) }
+    val usageAccess = remember(refresh) { UsageTracker.hasPermission(ctx) }
 
     val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -179,9 +182,9 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         )
         SettingRow(
             title = "Floating bubble",
-            about = "A small pill over every app with your top to-do, or the countdown while a timer runs. Tap it for your list; drag it anywhere, or push it off the side to tuck it into the edge.",
+            about = "A small pill over every app with your top to-do, or the countdown while a timer runs. Tap it for your list; drag it anywhere, or push it off the side to tuck it into the edge. Long-press to 1-tap Anchor.",
             checked = bubble,
-            shape = segmentShape(0, 3),
+            shape = segmentShape(0, 4),
         ) {
             bubble = it
             if (it) FloatingGoals.enable(ctx) else FloatingGoals.disable(ctx)
@@ -191,7 +194,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Nudge tucked bubble",
             about = "Briefly flashes the tucked edge tab red every few minutes while you still have open to-dos.",
             checked = bubbleNudge,
-            shape = segmentShape(1, 3),
+            shape = segmentShape(1, 4),
         ) {
             bubbleNudge = it
             AppPrefs.setBubbleNudge(ctx, it)
@@ -201,10 +204,37 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Your list in notifications",
             about = "Shows your list on the lock screen and lets you add a to-do from the notification shade.",
             checked = goalsNotification,
-            shape = segmentShape(2, 3),
+            shape = segmentShape(2, 4),
         ) {
             goalsNotification = it
             AppPrefs.setGoalsNotification(ctx, it)
+        }
+        Spacer(Modifier.height(2.dp))
+        Surface(shape = segmentShape(3, 4), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .clickable { UsageTracker.openPermissionSettings(ctx) }
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Anchor anti-drift (Usage Access)", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        if (usageAccess) {
+                            "Allowed — 1-tap Anchor captures your app and catches chain-hop drift locally (zero polling when idle)."
+                        } else {
+                            "Optional, 100% local: lets 1-tap Anchor capture your current/previous app and stop chain-hop drift. On Android 15 sideloads, allow restricted settings in App info first if greyed out."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                FilledTonalButton(
+                    onClick = { UsageTracker.openPermissionSettings(ctx) },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text(if (usageAccess) "On" else "Allow") }
+            }
         }
         Spacer(Modifier.height(16.dp))
         Text(
@@ -235,6 +265,9 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             }
             TextButton(onClick = { requestTile(ctx, TripTileService::class.java, R.string.trip_tile_label, R.drawable.ic_trip) }, shapes = ButtonDefaults.shapes()) {
                 Text("Add an “In&Out” button to Quick Settings")
+            }
+            TextButton(onClick = { requestTile(ctx, AnchorTileService::class.java, R.string.anchor_tile_label, R.drawable.ic_anchor) }, shapes = ButtonDefaults.shapes()) {
+                Text("Add an “Anchor” button to Quick Settings")
             }
         }
         if (AppPrefs.setupHidden(ctx)) {

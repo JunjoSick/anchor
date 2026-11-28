@@ -104,6 +104,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import dev.junjo.anchor.anchor.AnchorPolicy
+import dev.junjo.anchor.anchor.Anchors
+import dev.junjo.anchor.anchor.UsageTracker
 import dev.junjo.anchor.data.Checklist
 import dev.junjo.anchor.data.NoteStore
 import dev.junjo.anchor.data.Reminder
@@ -137,16 +140,23 @@ import java.time.format.FormatStyle
  * existing to-do (from ▶) open directly in their dedicated sheets without extra chrome.
  */
 class QuickAddActivity : ComponentActivity() {
-    enum class Kind { TODO, NOTE, REMIND, FOCUS, TRIP }
+    enum class Kind { TODO, NOTE, REMIND, FOCUS, TRIP, ANCHOR, ANCHOR_NOTE }
 
     /** What the sheet shows; [serial] counts requests, so each one starts with fresh state. */
-    private class Request(val kind: Kind, val text: String?, val todoId: String?, val serial: Int)
+    private class Request(
+        val kind: Kind,
+        val text: String?,
+        val todoId: String?,
+        val anchorId: String?,
+        val serial: Int,
+    )
 
     private var request by mutableStateOf<Request?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (handleQuickAnchor(intent)) return
         show(intent, serial = savedInstanceState?.getInt(STATE_SERIAL, 0) ?: 0)
         setContent {
             AnchorTheme {
@@ -158,6 +168,14 @@ class QuickAddActivity : ComponentActivity() {
                         when {
                             r.kind == Kind.TRIP -> TripSheetContent(
                                 initialText = r.text.orEmpty(),
+                                onClose = { finish() },
+                            )
+                            r.kind == Kind.ANCHOR -> AnchorSheetContent(
+                                initialText = r.text.orEmpty(),
+                                onClose = { finish() },
+                            )
+                            r.kind == Kind.ANCHOR_NOTE && r.anchorId != null -> AnchorNoteSheetContent(
+                                anchorId = r.anchorId,
                                 onClose = { finish() },
                             )
                             r.kind == Kind.FOCUS && r.todoId != null -> DedicatedFocusContent(
@@ -191,7 +209,18 @@ class QuickAddActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (handleQuickAnchor(intent)) return
         show(intent, serial = (request?.serial ?: 0) + 1)
+    }
+
+    /** Quick Settings tile 1-tap Anchor: collapses the shade, captures immediately, and closes in 1 frame. */
+    private fun handleQuickAnchor(intent: Intent?): Boolean {
+        if (intent?.action != ACTION_ANCHOR_QUICK) return false
+        if (FloatingGoals.canDraw(this) && UsageTracker.hasPermission(this) && Anchors.quickAnchor(this)) {
+            finish()
+            return true
+        }
+        return false
     }
 
     private fun show(intent: Intent?, serial: Int) {
@@ -200,16 +229,19 @@ class QuickAddActivity : ComponentActivity() {
             ACTION_REMIND -> Kind.REMIND
             ACTION_FOCUS -> Kind.FOCUS
             ACTION_TRIP -> Kind.TRIP
+            ACTION_ANCHOR, ACTION_ANCHOR_QUICK -> Kind.ANCHOR
+            ACTION_ANCHOR_NOTE -> Kind.ANCHOR_NOTE
             else -> Kind.TODO
         }
         val text = intent?.getStringExtra(EXTRA_TEXT)
+        val anchorId = intent?.getStringExtra(EXTRA_ANCHOR_ID)
         val hideIme = kind == Kind.FOCUS || (kind == Kind.TRIP && !text.isNullOrBlank())
         window.setSoftInputMode(
             (if (hideIme) WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN else WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE) or
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE,
         )
         if (hideIme) WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
-        request = Request(kind, text, intent?.getStringExtra(EXTRA_GOAL), serial)
+        request = Request(kind, text, intent?.getStringExtra(EXTRA_GOAL), anchorId, serial)
     }
 
     companion object {
@@ -218,8 +250,12 @@ class QuickAddActivity : ComponentActivity() {
         const val ACTION_REMIND = "dev.junjo.anchor.REMIND"
         const val ACTION_FOCUS = "dev.junjo.anchor.FOCUS"
         const val ACTION_TRIP = "dev.junjo.anchor.TRIP"
+        const val ACTION_ANCHOR = "dev.junjo.anchor.ANCHOR"
+        const val ACTION_ANCHOR_QUICK = "dev.junjo.anchor.ANCHOR_QUICK"
+        const val ACTION_ANCHOR_NOTE = "dev.junjo.anchor.ANCHOR_NOTE"
         private const val EXTRA_TEXT = "text"
         private const val EXTRA_GOAL = "goal"
+        private const val EXTRA_ANCHOR_ID = "anchor_id"
         private const val STATE_SERIAL = "serial"
 
         /** [text] fills the field, or for focus names what it's for; [todoId] ties a timer to a to-do. */
@@ -230,6 +266,8 @@ class QuickAddActivity : ComponentActivity() {
                 Kind.REMIND -> ACTION_REMIND
                 Kind.FOCUS -> ACTION_FOCUS
                 Kind.TRIP -> ACTION_TRIP
+                Kind.ANCHOR -> ACTION_ANCHOR
+                Kind.ANCHOR_NOTE -> ACTION_ANCHOR_NOTE
             }
             runCatching {
                 ctx.startActivity(
@@ -237,6 +275,17 @@ class QuickAddActivity : ComponentActivity() {
                         .setAction(action)
                         .apply { if (text != null) putExtra(EXTRA_TEXT, text) }
                         .apply { if (todoId != null) putExtra(EXTRA_GOAL, todoId) }
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+        }
+
+        fun openAnchorNote(ctx: Context, anchorId: String) {
+            runCatching {
+                ctx.startActivity(
+                    Intent(ctx, QuickAddActivity::class.java)
+                        .setAction(ACTION_ANCHOR_NOTE)
+                        .putExtra(EXTRA_ANCHOR_ID, anchorId)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 )
             }
@@ -1203,6 +1252,222 @@ private fun TripSheetContent(initialText: String, onClose: () -> Unit) {
                 shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.heightIn(min = 48.dp),
             ) { Text("Go") }
+        }
+    }
+}
+
+/** Dedicated Anchor capture sheet (manual checkpoint, recent-app 1-tap chips, or Usage Access setup). */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@Composable
+private fun AnchorSheetContent(initialText: String, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    val view = LocalView.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val canOverlay = FloatingGoals.canDraw(ctx)
+    val hasUsage = UsageTracker.hasPermission(ctx)
+    val recent = remember(hasUsage) {
+        if (!hasUsage) null
+        else {
+            val now = System.currentTimeMillis()
+            AnchorPolicy.recentCandidate(
+                UsageTracker.queryTransitions(ctx, now - 60_000L, now),
+                UsageTracker.ignoredPackages(ctx),
+                now,
+            )
+        }
+    }
+    var text by rememberSaveable { mutableStateOf(initialText) }
+    var note by rememberSaveable { mutableStateOf("") }
+    val focusReq = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        if (recent?.current == null) {
+            focusReq.requestFocus()
+            delay(120)
+            keyboard?.show()
+        } else {
+            keyboard?.hide()
+        }
+    }
+
+    fun anchorManual() {
+        if (text.isBlank()) return
+        Anchors.pushManual(label = text, note = note, startAway = true)
+        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        onClose()
+    }
+
+    Text(
+        "Anchor",
+        style = MaterialTheme.typography.titleLargeEmphasized,
+        modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+    )
+    Text(
+        "Save where you are so an interruption can't derail you.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 4.dp, bottom = 10.dp),
+    )
+
+    if (recent != null && (recent.previous != null || recent.current != null)) {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            recent.previous?.let { prev ->
+                val label = UsageTracker.appLabel(ctx, prev.packageName)
+                val secs = ((recent.switchedAgoMs + 500) / 1000).coerceAtLeast(1)
+                AssistChip(
+                    onClick = {
+                        Anchors.pushManual(
+                            label = label,
+                            note = note,
+                            packageName = prev.packageName,
+                            startAway = true,
+                        )
+                        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        onClose()
+                    },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_anchor), contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(if (recent.suggestPrevious) "$label (left ${secs}s ago)" else label, maxLines = 1) },
+                )
+            }
+            recent.current?.let { cur ->
+                val label = UsageTracker.appLabel(ctx, cur.packageName)
+                AssistChip(
+                    onClick = {
+                        Anchors.pushManual(
+                            label = label,
+                            note = note,
+                            packageName = cur.packageName,
+                            startAway = false,
+                        )
+                        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        onClose()
+                    },
+                    leadingIcon = { Icon(painterResource(R.drawable.ic_anchor), contentDescription = null, modifier = Modifier.size(16.dp)) },
+                    label = { Text(label, maxLines = 1) },
+                )
+            }
+        }
+    }
+
+    val fieldColors = TextFieldDefaults.colors(
+        focusedIndicatorColor = Color.Transparent,
+        unfocusedIndicatorColor = Color.Transparent,
+        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+    )
+    TextField(
+        value = text,
+        onValueChange = { text = it },
+        modifier = Modifier.fillMaxWidth().focusRequester(focusReq),
+        placeholder = { Text("What are you doing? e.g. Reading ch. 4") },
+        singleLine = true,
+        shape = RoundedCornerShape(24.dp),
+        colors = fieldColors,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { anchorManual() }),
+    )
+    Spacer(Modifier.height(8.dp))
+    TextField(
+        value = note,
+        onValueChange = { note = it },
+        modifier = Modifier.fillMaxWidth(),
+        placeholder = { Text("Optional 2-word cue (e.g. p. 42)") },
+        singleLine = true,
+        shape = RoundedCornerShape(24.dp),
+        colors = fieldColors,
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { anchorManual() }),
+    )
+
+    if (!hasUsage) {
+        Text(
+            "Tip: Allow Usage Access for 1-tap auto-capture and anti-chain-hop alerts (100% local, zero background polling). On Android 15 sideloads, allow restricted settings in App info first if greyed out.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 4.dp, top = 10.dp),
+        )
+    }
+
+    Spacer(Modifier.height(14.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!hasUsage) {
+            TextButton(onClick = { UsageTracker.openPermissionSettings(ctx) }, shapes = ButtonDefaults.shapes()) {
+                Text("Usage Access")
+            }
+        }
+        if (!canOverlay) {
+            TextButton(onClick = { FloatingGoals.openOverlayPermission(ctx) }, shapes = ButtonDefaults.shapes()) {
+                Text("Allow overlay")
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        Button(
+            onClick = ::anchorManual,
+            enabled = text.isNotBlank(),
+            shapes = ButtonDefaults.shapes(),
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) { Text("Anchor") }
+    }
+}
+
+/** Fast 1-line note editor for an already-active Anchor item (from the 1-tap toast or Anchor menu). */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun AnchorNoteSheetContent(anchorId: String, onClose: () -> Unit) {
+    val view = LocalView.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val state by Anchors.state.collectAsState()
+    val item = state.stack.firstOrNull { it.id == anchorId }
+    if (item == null) {
+        LaunchedEffect(Unit) { onClose() }
+        return
+    }
+    var note by rememberSaveable(anchorId) { mutableStateOf(item.note.orEmpty()) }
+    val focusReq = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        focusReq.requestFocus()
+        delay(100)
+        keyboard?.show()
+    }
+
+    fun save() {
+        Anchors.updateNote(anchorId, note)
+        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        onClose()
+    }
+
+    Text(
+        "Cue for ${item.label}",
+        style = MaterialTheme.typography.titleLargeEmphasized,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(start = 4.dp, bottom = 10.dp),
+    )
+    TextField(
+        value = note,
+        onValueChange = { note = it },
+        modifier = Modifier.fillMaxWidth().focusRequester(focusReq),
+        placeholder = { Text("e.g. p. 42, section 3") },
+        singleLine = true,
+        shape = RoundedCornerShape(24.dp),
+        colors = TextFieldDefaults.colors(
+            focusedIndicatorColor = Color.Transparent,
+            unfocusedIndicatorColor = Color.Transparent,
+            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+        ),
+        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { save() }),
+    )
+    Spacer(Modifier.height(14.dp))
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+        Button(onClick = ::save, shapes = ButtonDefaults.shapes(), modifier = Modifier.heightIn(min = 48.dp)) {
+            Text("Save")
         }
     }
 }

@@ -3,6 +3,7 @@ package dev.junjo.anchor
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import dev.junjo.anchor.anchor.Anchors
 import dev.junjo.anchor.notify.GoalsNotification
 import dev.junjo.anchor.overlay.FloatingGoals
 import dev.junjo.anchor.reminders.Reminders
@@ -22,6 +23,7 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 FocusTimer.restore()
                 Trips.catchUp()
+                Anchors.catchUp()
                 Reminders.scheduleAll(context)
                 GoalsNotification.update(context)
                 Widgets.refresh(context)

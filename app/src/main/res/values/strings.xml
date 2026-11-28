@@ -10,4 +10,7 @@
     <string name="shortcut_trip">In&amp;Out</string>
     <string name="note_tile_label">Note</string>
     <string name="trip_tile_label">In&amp;Out</string>
+    <string name="anchor_tile_label">Anchor</string>
+    <string name="share_anchor_label">Anchor Checkpoint</string>
+    <string name="shortcut_anchor">Anchor</string>
 </resources>
