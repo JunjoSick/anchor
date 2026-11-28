@@ -121,6 +121,29 @@ class TodoTest {
         assertEquals(5000L, rebalanced.first { it.id == "c" }.updatedAt)
     }
 
+    @Test fun batchReorderTopKPlacesPickedFirstAndPreservesUntouchedOrderAndStaleness() {
+        val initial = listOf(
+            todo("a", createdAt = 1, updatedAt = 10, order = 1000.0),
+            todo("b", createdAt = 2, updatedAt = 20, order = 2000.0),
+            todo("c", createdAt = 3, updatedAt = 30, order = 3000.0),
+            todo("d", createdAt = 4, updatedAt = 40, order = 4000.0),
+            todo("done", createdAt = 5, updatedAt = 50, doneAt = 60, order = 500.0),
+        )
+        // Pick only top 2: d then b. Remaining active items (a, c) stay in relative order underneath.
+        val ranked = reorderAll(initial, orderedIds = listOf("d", "b"), touchedIds = setOf("d", "b"), now = 9000)
+        assertEquals(listOf("d", "b", "a", "c"), ranked.active().map { it.id })
+        assertEquals(9000L, ranked.first { it.id == "d" }.updatedAt)
+        assertEquals(9000L, ranked.first { it.id == "b" }.updatedAt)
+        assertEquals(10L, ranked.first { it.id == "a" }.updatedAt)
+        assertEquals(30L, ranked.first { it.id == "c" }.updatedAt)
+        assertEquals(50L, ranked.first { it.id == "done" }.updatedAt)
+
+        // No-op when final active order is unchanged returns the exact same list.
+        val unchanged = reorderAll(ranked, orderedIds = listOf("d", "b", "a", "c"), touchedIds = setOf("d"), now = 9999)
+        assertEquals(ranked, unchanged)
+        assertEquals(9000L, unchanged.first { it.id == "d" }.updatedAt)
+    }
+
     @Test fun stepsProgressAndJsonRoundTrip() {
         val withSteps = todo("s", order = 1500.0, steps = "☐ Keys\n☑ Wallet\n☐ Meds")
         assertEquals(3, withSteps.checklistItems.size)

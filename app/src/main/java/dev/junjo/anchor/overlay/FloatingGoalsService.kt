@@ -109,6 +109,9 @@ import dev.junjo.anchor.anchor.AnchorStopCard
 import dev.junjo.anchor.anchor.AnchorToastBar
 import dev.junjo.anchor.anchor.Anchors
 import dev.junjo.anchor.anchor.UsageTracker
+import dev.junjo.anchor.calendar.Briefings
+import dev.junjo.anchor.calendar.TomorrowPill
+import dev.junjo.anchor.calendar.TomorrowStopCard
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
@@ -130,6 +133,7 @@ import dev.junjo.anchor.ui.TimerDisc
 import dev.junjo.anchor.ui.segmentShape
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
@@ -155,6 +159,8 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private var view: ComposeView? = null
     private var stopView: FrameLayout? = null
     private var anchorStopView: FrameLayout? = null
+    private var tomorrowView: FrameLayout? = null
+    private var tomorrowGateRegistered = false
 
     private var expanded by mutableStateOf(false)
     private var showTodoOverAnchor by mutableStateOf(false)
@@ -185,6 +191,19 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         override fun onReceive(context: Context, intent: Intent) = syncLifecycleWithScreen()
     }
 
+    /**
+     * Dynamically registered ONLY while an Evening Tomorrow briefing is pending (unregistered
+     * immediately on acknowledgement -> 0 idle battery). Pops the silent Tomorrow card on unlock
+     * or when plugging into a wired/wireless charger for bed.
+     */
+    private val tomorrowGateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_USER_PRESENT || intent.action == Intent.ACTION_POWER_CONNECTED) {
+                Briefings.triggerOverlayOnInteraction(this@FloatingGoalsService)
+            }
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
@@ -205,6 +224,119 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         )
         observeTrips()
         observeAnchors()
+        observeBriefings()
+    }
+
+    /** Watches silent Evening Tomorrow state: untucks pill, arms unlock/charger gate, and shows TomorrowStopCard. */
+    private fun observeBriefings() {
+        lifecycleScope.launch {
+            var wasPending = false
+            Briefings.tomorrowPending.collect { pending ->
+                val isPending = pending != null
+                syncTomorrowGateReceiver(isPending)
+                if (isPending && !wasPending) {
+                    showList(false)
+                    if (dock != Dock.NONE) {
+                        animator?.cancel()
+                        revealPending = false
+                        view?.alpha = 1f
+                        dock = Dock.NONE
+                        params.x = 0
+                        applyNow()
+                    }
+                }
+                wasPending = isPending
+                val showCard = pending != null && pending.showOverlayNow && !Trips.isActive && !Anchors.state.value.needsStopWall
+                if (showCard) {
+                    showList(false)
+                    showTomorrowCard()
+                } else {
+                    hideTomorrowCard()
+                }
+            }
+        }
+    }
+
+    private fun syncTomorrowGateReceiver(shouldRegister: Boolean) {
+        if (shouldRegister == tomorrowGateRegistered) return
+        if (shouldRegister) {
+            ContextCompat.registerReceiver(
+                this,
+                tomorrowGateReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_USER_PRESENT)
+                    addAction(Intent.ACTION_POWER_CONNECTED)
+                },
+                ContextCompat.RECEIVER_NOT_EXPORTED,
+            )
+            tomorrowGateRegistered = true
+        } else {
+            runCatching { unregisterReceiver(tomorrowGateReceiver) }
+            tomorrowGateRegistered = false
+        }
+    }
+
+    private fun showTomorrowCard() {
+        if (tomorrowView != null || !FloatingGoals.canDraw(this)) return
+        val cardParams = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        val container = BackBlockingContainer(this).apply {
+            setViewTreeLifecycleOwner(this@FloatingGoalsService)
+            setViewTreeSavedStateRegistryOwner(this@FloatingGoalsService)
+            val compose = ComposeView(this@FloatingGoalsService).apply {
+                setContent {
+                    AnchorTheme {
+                        val pending by Briefings.tomorrowPending.collectAsState()
+                        val current = pending
+                        if (current != null && current.showOverlayNow) {
+                            TomorrowStopCard(
+                                pending = current,
+                                onGotIt = {
+                                    hideTomorrowCard()
+                                    Briefings.acknowledgeTomorrow(this@FloatingGoalsService)
+                                },
+                                onSnooze = {
+                                    hideTomorrowCard()
+                                    Briefings.snoozeTomorrow(this@FloatingGoalsService, 60)
+                                },
+                                onSetAlarm = { h, m, label ->
+                                    Briefings.openSetWakeAlarm(this@FloatingGoalsService, h, m, label)
+                                    hideTomorrowCard()
+                                    Briefings.snoozeTomorrow(this@FloatingGoalsService, 10)
+                                },
+                                onCheckAlarms = {
+                                    Briefings.openShowAlarms(this@FloatingGoalsService)
+                                    hideTomorrowCard()
+                                    Briefings.snoozeTomorrow(this@FloatingGoalsService, 10)
+                                },
+                                onPrepTodo = {
+                                    Briefings.addPrepTodo(this@FloatingGoalsService)
+                                    hideTomorrowCard()
+                                    Briefings.acknowledgeTomorrow(this@FloatingGoalsService)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            addView(compose, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        runCatching {
+            windowManager.addView(container, cardParams)
+            tomorrowView = container
+        }
+    }
+
+    private fun hideTomorrowCard() {
+        tomorrowView?.let { runCatching { windowManager.removeView(it) } }
+        tomorrowView = null
     }
 
     /**
@@ -240,15 +372,15 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         lifecycleScope.launch {
             lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 Anchors.catchUp()
-                Anchors.state.collectLatest { state ->
+                combine(Anchors.state, AppPrefs.antiDriftFlow) { state, enabled -> state to enabled }.collectLatest { (state, enabled) ->
                     val initialInterval = AnchorPolicy.pollIntervalMs(state, System.currentTimeMillis())
-                    if (initialInterval <= 0L || !UsageTracker.hasPermission(this@FloatingGoalsService)) return@collectLatest
+                    if (!enabled || initialInterval <= 0L || !UsageTracker.isEnabled(this@FloatingGoalsService)) return@collectLatest
                     // Rolling cursor clamped to the last 60s on screen-on resume: catches rapid A -> B -> C hops.
                     var lastQueryMs = (System.currentTimeMillis() - 60_000L).coerceAtLeast(state.top?.createdAt ?: 0L)
                     while (true) {
                         val current = Anchors.state.value
                         val waitMs = AnchorPolicy.pollIntervalMs(current, System.currentTimeMillis())
-                        if (waitMs <= 0L) return@collectLatest
+                        if (waitMs <= 0L || !UsageTracker.isEnabled(this@FloatingGoalsService)) return@collectLatest
                         delay(waitMs)
                         val now = System.currentTimeMillis()
                         val events = UsageTracker.queryTransitions(this@FloatingGoalsService, lastQueryMs, now)
@@ -503,9 +635,11 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
 
     override fun onDestroy() {
         runCatching { unregisterReceiver(screenReceiver) }
+        syncTomorrowGateReceiver(false)
         animator?.cancel()
         hideStopCard()
         hideAnchorStopCard()
+        hideTomorrowCard()
         lifecycleRegistry.currentState = Lifecycle.State.DESTROYED
         view?.let { runCatching { windowManager.removeView(it) } }
         view = null
@@ -624,6 +758,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             showList(false)
                             Anchors.returnToTop(this@FloatingGoalsService)
                         },
+                        onOpenTomorrow = {
+                            showList(false)
+                            Briefings.openOverlay(this@FloatingGoalsService)
+                        },
                         onOpenApp = {
                             showList(false)
                             open(Intent(this@FloatingGoalsService, MainActivity::class.java))
@@ -737,7 +875,7 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val v = view ?: return
         val w = width()
         params.y = clampY(startY + dy.toInt(), height())
-        val blockTuck = Trips.isActive || (Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP)
+        val blockTuck = Trips.isActive || (Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) || Briefings.isPending
         if (dock == Dock.NONE) {
             if (blockTuck) {
                 // During an active In&Out trip or AWAY anchor the breadcrumb pill stays on screen.
@@ -777,7 +915,7 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val sw = screenWidth()
         val left = leftX()
         val centre = left + w / 2
-        val canTuck = !Trips.isActive && !(Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP)
+        val canTuck = !Trips.isActive && !(Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) && !Briefings.isPending
         when {
             canTuck && left < -w * 0.25f -> tuck(Dock.LEFT)
             canTuck && left + w > sw + w * 0.25f -> tuck(Dock.RIGHT)
@@ -919,6 +1057,7 @@ private fun Bubble(
     onQuickAnchor: () -> Unit,
     onAnchorNote: (String) -> Unit,
     onAnchorReturn: () -> Unit,
+    onOpenTomorrow: () -> Unit,
     onOpenApp: () -> Unit,
     onTripDone: () -> Unit,
     onTripLater: () -> Unit,
@@ -931,6 +1070,7 @@ private fun Bubble(
     val anchor by Anchors.state.collectAsState()
     val anchorFlash by Anchors.flashSerial.collectAsState()
     val anchorToast by Anchors.toast.collectAsState()
+    val tomorrowPending by Briefings.tomorrowPending.collectAsState()
     val nudge by AppPrefs.bubbleNudgeFlow.collectAsState()
     val active = todos.active()
 
@@ -980,6 +1120,14 @@ private fun Bubble(
                         )
                     }
                 }
+            }
+        }
+        tomorrowPending != null && !expanded -> Box(Modifier.padding(8.dp)) {
+            tomorrowPending?.let { current ->
+                TomorrowPill(
+                    pending = current,
+                    touch = Modifier.bubbleDrag(gestures, onTap = onOpenTomorrow),
+                )
             }
         }
         dock != Dock.NONE -> EdgeTab(
@@ -1154,27 +1302,37 @@ private fun ExpandedList(
 ) {
     val view = LocalView.current
     Surface(
-        shape = RoundedCornerShape(28.dp),
+        shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         shadowElevation = 8.dp,
-        modifier = Modifier.width(300.dp).heightIn(max = maxHeight),
+        modifier = Modifier.width(252.dp).heightIn(max = maxHeight),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
             // The title is the drag handle, so the list and buttons stay easy to tap.
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (active.isEmpty()) "To-do" else "To-do · ${active.size}",
                     style = MaterialTheme.typography.titleMediumEmphasized,
-                    modifier = drag.weight(1f).padding(start = 8.dp, top = 12.dp, bottom = 12.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = drag.weight(1f).padding(start = 6.dp, top = 10.dp, bottom = 10.dp),
                 )
-                IconButton(onClick = onOpenApp, shapes = IconButtonDefaults.shapes()) {
+                IconButton(
+                    onClick = onOpenApp,
+                    shapes = IconButtonDefaults.shapes(),
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(
                         painterResource(R.drawable.ic_open_in_new),
                         contentDescription = "Open Anchor",
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(18.dp),
                     )
                 }
-                TextButton(onClick = onTuck, shapes = ButtonDefaults.shapes()) { Text("Tuck away") }
+                TextButton(
+                    onClick = onTuck,
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text("Tuck") }
             }
 
             // Middle content scrolls when the viewport is short (e.g. landscape), keeping the
@@ -1183,27 +1341,28 @@ private fun ExpandedList(
             if (timer.isActive) {
                 val readyPhase = timer.phase == FocusTimer.Phase.READY
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
+                    shape = RoundedCornerShape(18.dp),
                     color = if (readyPhase) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.primaryContainer,
                     contentColor = if (readyPhase) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onPrimaryContainer,
-                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
                 ) {
-                    Column(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)) {
+                    Column(Modifier.padding(start = 10.dp, end = 2.dp, top = 4.dp, bottom = 4.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             val now = rememberNow(active = timer.status == Status.RUNNING, alignTo = timer.endAt)
                             val fraction = if (timer.totalMs > 0) timer.remaining(now).toFloat() / timer.totalMs else 0f
-                            TimerDisc(fraction, Modifier.size(28.dp), ready = readyPhase)
-                            Spacer(Modifier.width(10.dp))
+                            TimerDisc(fraction, Modifier.size(24.dp), ready = readyPhase)
+                            Spacer(Modifier.width(8.dp))
                             Text(
                                 when {
                                     timer.isReadyRinging -> "Time to start!"
                                     timer.status == Status.RINGING -> "Time's up"
                                     else -> formatDuration(timer.remaining(now))
                                 },
-                                style = MaterialTheme.typography.titleMediumEmphasized,
+                                style = MaterialTheme.typography.titleSmallEmphasized,
+                                maxLines = 1,
                                 modifier = Modifier.weight(1f),
                             )
-                            val compact = PaddingValues(horizontal = 8.dp)
+                            val compact = PaddingValues(horizontal = 6.dp)
                             when {
                                 timer.isReadyRinging -> Unit
                                 timer.status == Status.RINGING -> {
@@ -1213,20 +1372,20 @@ private fun ExpandedList(
                                 timer.isGettingReady -> Unit
                                 timer.status == Status.PAUSED -> {
                                     TextButton(onClick = { FocusTimer.addMinutes(5) }, contentPadding = compact, shapes = ButtonDefaults.shapes()) { Text("+5") }
-                                    IconButton(onClick = { FocusTimer.resume() }, shapes = IconButtonDefaults.shapes()) {
-                                        Icon(painterResource(R.drawable.ic_play), contentDescription = "Resume")
+                                    IconButton(onClick = { FocusTimer.resume() }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
+                                        Icon(painterResource(R.drawable.ic_play), contentDescription = "Resume", modifier = Modifier.size(20.dp))
                                     }
                                 }
                                 else -> {
                                     TextButton(onClick = { FocusTimer.addMinutes(5) }, contentPadding = compact, shapes = ButtonDefaults.shapes()) { Text("+5") }
-                                    IconButton(onClick = { FocusTimer.pause() }, shapes = IconButtonDefaults.shapes()) {
-                                        Icon(painterResource(R.drawable.ic_pause), contentDescription = "Pause")
+                                    IconButton(onClick = { FocusTimer.pause() }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
+                                        Icon(painterResource(R.drawable.ic_pause), contentDescription = "Pause", modifier = Modifier.size(20.dp))
                                     }
                                 }
                             }
                             if (timer.status != Status.RINGING || timer.isReadyRinging) {
-                                IconButton(onClick = { FocusTimer.stop() }, shapes = IconButtonDefaults.shapes()) {
-                                    Icon(painterResource(R.drawable.ic_close), contentDescription = "Stop")
+                                IconButton(onClick = { FocusTimer.stop() }, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(40.dp)) {
+                                    Icon(painterResource(R.drawable.ic_close), contentDescription = "Stop", modifier = Modifier.size(20.dp))
                                 }
                             }
                         }
@@ -1272,7 +1431,7 @@ private fun ExpandedList(
                                 // Only tapping the circle completes the to-do; tapping text expands long items & checklists.
                                 Box(
                                     Modifier
-                                        .size(48.dp)
+                                        .size(44.dp)
                                         .clip(CircleShape)
                                         .clickable {
                                             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
@@ -1284,21 +1443,21 @@ private fun ExpandedList(
                                         painterResource(R.drawable.ic_circle),
                                         contentDescription = "Mark done",
                                         tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(22.dp),
+                                        modifier = Modifier.size(21.dp),
                                     )
                                 }
                                 Column(
                                     Modifier
                                         .weight(1f)
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(RoundedCornerShape(10.dp))
                                         .clickable {
                                             expandedIds = if (isExpanded) expandedIds - todo.id else expandedIds + todo.id
                                         }
-                                        .padding(horizontal = 4.dp, vertical = 10.dp),
+                                        .padding(horizontal = 2.dp, vertical = 8.dp),
                                 ) {
                                     Text(
                                         todo.text,
-                                        style = MaterialTheme.typography.bodyLarge,
+                                        style = MaterialTheme.typography.bodyMedium,
                                         maxLines = if (isExpanded) Int.MAX_VALUE else 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -1310,16 +1469,21 @@ private fun ExpandedList(
                                         )
                                     }
                                 }
-                                IconButton(onClick = { onFocus(todo) }, shapes = IconButtonDefaults.shapes()) {
+                                IconButton(
+                                    onClick = { onFocus(todo) },
+                                    shapes = IconButtonDefaults.shapes(),
+                                    modifier = Modifier.size(40.dp),
+                                ) {
                                     Icon(
                                         painterResource(R.drawable.ic_play),
                                         contentDescription = "Focus on this",
                                         tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp),
                                     )
                                 }
                             }
                             if (isExpanded && items.isNotEmpty()) {
-                                Column(Modifier.fillMaxWidth().padding(start = 38.dp, end = 10.dp, bottom = 8.dp)) {
+                                Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 8.dp, bottom = 6.dp)) {
                                     items.forEachIndexed { idx, step ->
                                         Row(
                                             Modifier
@@ -1332,7 +1496,7 @@ private fun ExpandedList(
                                                         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                                                     }
                                                 }
-                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                                .padding(horizontal = 6.dp, vertical = 5.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                         ) {
                                             Icon(
@@ -1344,7 +1508,7 @@ private fun ExpandedList(
                                             Spacer(Modifier.width(8.dp))
                                             Text(
                                                 step.text,
-                                                style = MaterialTheme.typography.bodyMedium,
+                                                style = MaterialTheme.typography.bodySmall,
                                                 color = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                                                 textDecoration = if (step.checked) TextDecoration.LineThrough else TextDecoration.None,
                                             )
@@ -1358,18 +1522,18 @@ private fun ExpandedList(
             }
             }
 
-            Spacer(Modifier.height(8.dp))
-            val actionPad = PaddingValues(horizontal = 6.dp)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Spacer(Modifier.height(6.dp))
+            val actionPad = PaddingValues(horizontal = 4.dp)
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 FilledTonalButton(
                     onClick = { onAdd(QuickAddActivity.Kind.TODO) },
                     contentPadding = actionPad,
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Add", maxLines = 1)
+                    Icon(painterResource(R.drawable.ic_add), contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("Add", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }
                 FilledTonalButton(
                     onClick = { onAdd(QuickAddActivity.Kind.NOTE) },
@@ -1377,15 +1541,15 @@ private fun ExpandedList(
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.weight(1f),
                 ) {
-                    Icon(painterResource(R.drawable.ic_note), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("Note", maxLines = 1)
+                    Icon(painterResource(R.drawable.ic_note), contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("Note", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }
                 FilledTonalButton(
                     onClick = onQuickAnchor,
                     contentPadding = actionPad,
                     shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.width(42.dp),
                 ) {
                     Icon(painterResource(R.drawable.ic_anchor), contentDescription = "Anchor here", modifier = Modifier.size(16.dp))
                 }
@@ -1393,11 +1557,11 @@ private fun ExpandedList(
                     onClick = { onAdd(QuickAddActivity.Kind.TRIP) },
                     contentPadding = actionPad,
                     shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.weight(1.24f),
                 ) {
-                    Icon(painterResource(R.drawable.ic_trip), contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("In&Out", maxLines = 1)
+                    Icon(painterResource(R.drawable.ic_trip), contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("In&Out", style = MaterialTheme.typography.labelMedium, maxLines = 1)
                 }
             }
         }

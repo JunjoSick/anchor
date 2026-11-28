@@ -78,7 +78,7 @@ object Anchors {
      */
     fun quickAnchor(ctx: Context): Boolean {
         val now = System.currentTimeMillis()
-        if (!UsageTracker.hasPermission(ctx)) {
+        if (!UsageTracker.isEnabled(ctx)) {
             QuickAddActivity.open(ctx, QuickAddActivity.Kind.ANCHOR)
             return false
         }
@@ -210,7 +210,7 @@ object Anchors {
         val s = _state.value
         if (!s.isActive || s.needsStopWall) return
         val now = System.currentTimeMillis()
-        val hasUsage = UsageTracker.hasPermission(appContext)
+        val hasUsage = UsageTracker.isEnabled(appContext)
         val top = s.top ?: return
         val triggerAt = AnchorPolicy.plannedNudgeAt(s, hasUsage, now - 1) ?: return
         if (now + 5_000L < triggerAt) {
@@ -250,7 +250,7 @@ object Anchors {
     /** Marks the top anchor finished and pops it off the stack (surfacing any layer underneath). */
     fun doneTop() {
         val now = System.currentTimeMillis()
-        val res = AnchorPolicy.pop(_state.value, UsageTracker.hasPermission(appContext), now)
+        val res = AnchorPolicy.pop(_state.value, UsageTracker.isEnabled(appContext), now)
         res.popped?.let(::cleanupImage)
         _toast.value = null
         setState(res.state)
@@ -303,7 +303,7 @@ object Anchors {
     /** Promotes the detour app (e.g. WhatsApp) onto the stack above the original anchor (Kindle). */
     fun anchorDetour() {
         val now = System.currentTimeMillis()
-        val res = AnchorPolicy.anchorDetour(_state.value, UUID.randomUUID().toString(), UsageTracker.hasPermission(appContext), now)
+        val res = AnchorPolicy.anchorDetour(_state.value, UUID.randomUUID().toString(), UsageTracker.isEnabled(appContext), now)
         res.evictedOldest?.let {
             addAnchorToTodos(it)
             cleanupImage(it)
@@ -315,7 +315,7 @@ object Anchors {
     /** Consciously stays in the current app while keeping the breadcrumb pill active (+20m snooze). */
     fun stayForNow() {
         val now = System.currentTimeMillis()
-        setState(AnchorPolicy.stayInCurrentApp(_state.value, UsageTracker.hasPermission(appContext), now))
+        setState(AnchorPolicy.stayInCurrentApp(_state.value, UsageTracker.isEnabled(appContext), now))
     }
 
     /** Clears the depth-3 warning so the user can proceed with all 3 layers intentionally. */
@@ -339,6 +339,18 @@ object Anchors {
         FloatingGoals.sync(appContext)
     }
 
+    /** Re-syncs active nudge timing (and clears any live drift wall) when the user flips Anti-drift in Settings. */
+    fun onAntiDriftChanged() {
+        if (!::appContext.isInitialized) return
+        val s = _state.value
+        if (!s.isActive) return
+        if (!UsageTracker.isEnabled(appContext) && s.phase == AnchorPhase.DRIFT_STOP) {
+            setState(s.copy(phase = AnchorPhase.AWAY, driftAt = 0L))
+        } else {
+            scheduleNudge(s)
+        }
+    }
+
     /** Copies a shared screenshot/image URI into app-private cache (downscaled for fast thumbnailing). */
     fun cacheSharedImage(ctx: Context, source: Uri): String? = runCatching {
         val dir = File(ctx.cacheDir, "anchor_shots").apply { mkdirs() }
@@ -356,7 +368,7 @@ object Anchors {
     }.getOrNull()
 
     private fun pushItem(item: AnchorItem, startAway: Boolean, now: Long): AnchorPolicy.PushResult {
-        val hasUsage = UsageTracker.hasPermission(appContext)
+        val hasUsage = UsageTracker.isEnabled(appContext)
         val res = AnchorPolicy.push(_state.value, item, startAway = startAway, hasUsageAccess = hasUsage, now = now)
         res.evictedOldest?.let {
             addAnchorToTodos(it)
@@ -401,7 +413,7 @@ object Anchors {
         val am = appContext.getSystemService(AlarmManager::class.java)
         val pi = nudgePendingIntent(appContext)
         am.cancel(pi)
-        val at = AnchorPolicy.plannedNudgeAt(state, UsageTracker.hasPermission(appContext), System.currentTimeMillis())
+        val at = AnchorPolicy.plannedNudgeAt(state, UsageTracker.isEnabled(appContext), System.currentTimeMillis())
             ?: return
         am.set(AlarmManager.RTC, at, pi)
     }

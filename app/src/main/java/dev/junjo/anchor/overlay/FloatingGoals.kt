@@ -7,6 +7,7 @@ import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import dev.junjo.anchor.anchor.Anchors
+import dev.junjo.anchor.calendar.Briefings
 import dev.junjo.anchor.trip.Trips
 
 /**
@@ -28,8 +29,8 @@ object FloatingGoals {
     /** True when the user's bubble toggle is on and overlay permission is granted. */
     fun isOn(ctx: Context) = wanted(ctx) && canDraw(ctx)
 
-    /** True while the overlay service should be running: bubble is on, or an In&Out trip or Anchor is active. */
-    fun shouldRun(ctx: Context) = (wanted(ctx) || Trips.isActive || Anchors.isActive) && canDraw(ctx)
+    /** True while the overlay service should run: bubble on, or an In&Out trip, Anchor, or Tomorrow briefing active. */
+    fun shouldRun(ctx: Context) = (wanted(ctx) || Trips.isActive || Anchors.isActive || Briefings.isPending) && canDraw(ctx)
 
     fun openOverlayPermission(ctx: Context) {
         runCatching {

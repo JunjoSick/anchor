@@ -1,5 +1,6 @@
 package dev.junjo.anchor.ui
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.NotificationManager
 import android.app.StatusBarManager
@@ -11,11 +12,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.format.DateFormat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,7 +27,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
@@ -32,8 +37,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -49,15 +58,24 @@ import dev.junjo.anchor.NoteTileService
 import dev.junjo.anchor.QuickAddTileService
 import dev.junjo.anchor.R
 import dev.junjo.anchor.TripTileService
+import dev.junjo.anchor.anchor.Anchors
 import dev.junjo.anchor.anchor.UsageTracker
+import dev.junjo.anchor.calendar.Briefings
+import dev.junjo.anchor.calendar.CalendarAlerts
+import dev.junjo.anchor.calendar.CalendarChangeJobService
+import dev.junjo.anchor.calendar.DeviceCalendars
 import dev.junjo.anchor.data.Backup
 import dev.junjo.anchor.data.today
 import dev.junjo.anchor.notify.Notifications
 import dev.junjo.anchor.overlay.FloatingGoals
+import dev.junjo.anchor.widget.DayRollover
 import dev.junjo.anchor.widget.Widgets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
 
 private class SetupItem(val title: String, val why: String, val button: String, val fix: () -> Unit)
 
@@ -135,7 +153,7 @@ private fun setupItems(ctx: Context, onWidgetUnsupported: () -> Unit): List<Setu
     )
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (String) -> Unit) {
     val ctx = LocalContext.current
@@ -144,6 +162,61 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     var bubble by remember(refresh) { mutableStateOf(FloatingGoals.isOn(ctx)) }
     var bubbleNudge by remember { mutableStateOf(AppPrefs.bubbleNudge(ctx)) }
     val usageAccess = remember(refresh) { UsageTracker.hasPermission(ctx) }
+    val antiDriftPref by AppPrefs.antiDriftFlow.collectAsState()
+    val antiDriftOn = usageAccess && antiDriftPref
+    var calendarGranted by remember(refresh) { mutableStateOf(DeviceCalendars.hasPermission(ctx)) }
+    var calendarsExpanded by remember { mutableStateOf(false) }
+    val hiddenCalendars by AppPrefs.hiddenCalendarsFlow.collectAsState()
+    val deviceCalendars = remember(calendarGranted, refresh) {
+        if (calendarGranted) DeviceCalendars.listCalendars(ctx) else emptyList()
+    }
+    var morningMins by remember { mutableIntStateOf(AppPrefs.morningBriefingMinutes(ctx)) }
+    var eveningMins by remember { mutableIntStateOf(AppPrefs.eveningBriefingMinutes(ctx)) }
+    var pickingBriefing by remember { mutableStateOf<String?>(null) }
+
+    val calendarPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        calendarGranted = ok || DeviceCalendars.hasPermission(ctx)
+        if (calendarGranted) {
+            CalendarChangeJobService.sync(ctx)
+            Widgets.refresh(ctx)
+            Briefings.evaluateEvening(ctx)
+        }
+    }
+
+    pickingBriefing?.let { which ->
+        val cur = if (which == "morning") morningMins else eveningMins
+        val tp = rememberTimePickerState(
+            initialHour = (cur / 60).coerceIn(0, 23),
+            initialMinute = cur % 60,
+            is24Hour = DateFormat.is24HourFormat(ctx),
+        )
+        AlertDialog(
+            onDismissRequest = { pickingBriefing = null },
+            title = { Text(if (which == "morning") "Morning Today briefing" else "Evening Tomorrow check") },
+            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = tp) } },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val m = tp.hour * 60 + tp.minute
+                        if (which == "morning") {
+                            morningMins = m
+                            AppPrefs.setMorningBriefingMinutes(ctx, m)
+                            CalendarAlerts.scheduleAll(ctx)
+                        } else {
+                            eveningMins = m
+                            AppPrefs.setEveningBriefingMinutes(ctx, m)
+                            Briefings.scheduleEvening(ctx)
+                            DayRollover.schedule(ctx)
+                        }
+                        pickingBriefing = null
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text("Set") }
+            },
+            dismissButton = { TextButton(onClick = { pickingBriefing = null }, shapes = ButtonDefaults.shapes()) { Text("Cancel") } },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        )
+    }
 
     val exportBackup = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -210,30 +283,146 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             AppPrefs.setGoalsNotification(ctx, it)
         }
         Spacer(Modifier.height(2.dp))
-        Surface(shape = segmentShape(3, 4), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+        SettingRow(
+            title = "Anchor anti-drift",
+            about = when {
+                antiDriftOn -> "Captures your app on 1-tap Anchor and catches chain-hop drift locally (zero polling when idle)."
+                usageAccess -> "Off — Anchor still saves manual or shared checkpoints without watching app switches."
+                else -> "Needs Usage Access (100% local) to capture your current app and stop chain-hop drift. On Android 15+ sideloads, allow restricted settings in App info first if greyed out."
+            },
+            checked = antiDriftOn,
+            shape = segmentShape(3, 4),
+        ) { on ->
+            if (on) {
+                AppPrefs.setAntiDrift(ctx, true)
+                Anchors.onAntiDriftChanged()
+                if (!usageAccess) UsageTracker.openPermissionSettings(ctx)
+            } else {
+                AppPrefs.setAntiDrift(ctx, false)
+                Anchors.onAntiDriftChanged()
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Text(
+            "Calendar & briefings",
+            style = MaterialTheme.typography.titleMediumEmphasized,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
+        )
+        Surface(shape = segmentShape(0, 3), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            if (calendarGranted) calendarsExpanded = !calendarsExpanded
+                            else calendarPermission.launch(Manifest.permission.READ_CALENDAR)
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Phone calendars (offline)", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (calendarGranted) {
+                                "${deviceCalendars.count { it.id !in hiddenCalendars }} of ${deviceCalendars.size} shown · tap to pick"
+                            } else {
+                                "Read-only local access to your Google / work calendars already on this phone (zero internet)."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    FilledTonalButton(
+                        onClick = {
+                            if (calendarGranted) calendarsExpanded = !calendarsExpanded
+                            else calendarPermission.launch(Manifest.permission.READ_CALENDAR)
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(if (calendarGranted) (if (calendarsExpanded) "Hide" else "Choose") else "Allow") }
+                }
+                if (calendarGranted && calendarsExpanded && deviceCalendars.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    deviceCalendars.forEach { cal ->
+                        val shown = cal.id !in hiddenCalendars
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    AppPrefs.setCalendarVisible(ctx, cal.id, !shown)
+                                    Widgets.refresh(ctx)
+                                }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(cal.name, style = MaterialTheme.typography.bodyMedium)
+                                if (cal.accountName.isNotBlank() && cal.accountName != cal.name) {
+                                    Text(
+                                        cal.accountName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Switch(
+                                checked = shown,
+                                onCheckedChange = {
+                                    AppPrefs.setCalendarVisible(ctx, cal.id, it)
+                                    Widgets.refresh(ctx)
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Surface(shape = segmentShape(1, 3), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
             Row(
                 Modifier
-                    .clickable { UsageTracker.openPermissionSettings(ctx) }
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
+                    .clickable { pickingBriefing = "morning" }
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Anchor anti-drift (Usage Access)", style = MaterialTheme.typography.titleMedium)
+                    Text("Morning Today card", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        if (usageAccess) {
-                            "Allowed — 1-tap Anchor captures your app and catches chain-hop drift locally (zero polling when idle)."
-                        } else {
-                            "Optional, 100% local: lets 1-tap Anchor capture your current/previous app and stop chain-hop drift. On Android 15 sideloads, allow restricted settings in App info first if greyed out."
-                        },
+                        "Silent overview of today's events & horizon heads-ups when you open Anchor.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                FilledTonalButton(
-                    onClick = { UsageTracker.openPermissionSettings(ctx) },
-                    shapes = ButtonDefaults.shapes(),
-                ) { Text(if (usageAccess) "On" else "Allow") }
+                Text(
+                    formatBriefingTime(morningMins),
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Surface(shape = segmentShape(2, 3), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .clickable { pickingBriefing = "evening" }
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Evening Tomorrow check", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Silent smart-escalating check (amber pill + unlock/charger card + wake-alarm check) when tomorrow has timed events.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    formatBriefingTime(eveningMins),
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                    color = MaterialTheme.colorScheme.primary,
+                )
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -310,3 +499,7 @@ private fun requestTile(ctx: Context, tile: Class<*>, label: Int, icon: Int) {
         ctx.mainExecutor,
     ) { }
 }
+
+private fun formatBriefingTime(minutesSinceMidnight: Int): String =
+    LocalTime.of((minutesSinceMidnight / 60).coerceIn(0, 23), (minutesSinceMidnight % 60).coerceIn(0, 59))
+        .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))

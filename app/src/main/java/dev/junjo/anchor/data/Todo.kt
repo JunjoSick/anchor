@@ -173,6 +173,38 @@ internal fun reorderBetween(
     }
 }
 
+/**
+ * Pure batch reorder: places active to-dos in [orderedIds] first (in that exact order), keeping any
+ * remaining active to-dos (such as stale items or unpicked items) in their existing relative order
+ * right underneath. Only items in [touchedIds] have their [Todo.updatedAt] refreshed so untouched
+ * items preserve their 3-day staleness timers. Returns [all] unchanged if the active order is identical.
+ */
+internal fun reorderAll(
+    all: List<Todo>,
+    orderedIds: List<String>,
+    touchedIds: Set<String> = emptySet(),
+    now: Long = System.currentTimeMillis(),
+): List<Todo> {
+    val activeBefore = all.active()
+    if (activeBefore.size <= 1) return all
+    val activeIds = activeBefore.map { it.id }.toSet()
+    val validOrdered = orderedIds.distinct().filter { it in activeIds }
+    if (validOrdered.isEmpty()) return all
+    val orderedSet = validOrdered.toSet()
+    val finalIds = validOrdered + activeBefore.map { it.id }.filterNot { it in orderedSet }
+    if (finalIds == activeBefore.map { it.id }) return all
+
+    val newOrders = finalIds.mapIndexed { idx, id -> id to (idx + 1) * ORDER_STEP }.toMap()
+    return all.map { t ->
+        val assigned = newOrders[t.id]
+        when {
+            assigned == null -> t
+            t.id in touchedIds -> t.copy(order = assigned, pinnedAt = null, updatedAt = now)
+            else -> t.copy(order = assigned, pinnedAt = null)
+        }
+    }
+}
+
 /** Older day-based helper retained for unit tests and compatibility. */
 fun List<Todo>.carriedOver(today: String = today()): List<Todo> = active().filter { it.day < today }
 

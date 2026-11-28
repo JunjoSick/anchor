@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Process
 import android.provider.Settings
+import dev.junjo.anchor.AppPrefs
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -24,6 +25,9 @@ object UsageTracker {
         ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), ctx.packageName) ==
             AppOpsManager.MODE_ALLOWED
     }.getOrDefault(false)
+
+    /** True only when the user's in-app Anti-drift switch is on AND Usage Access is granted. */
+    fun isEnabled(ctx: Context): Boolean = AppPrefs.antiDrift(ctx) && hasPermission(ctx)
 
     fun openPermissionSettings(ctx: Context) {
         val pkgIntent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
@@ -50,7 +54,7 @@ object UsageTracker {
 
     /** Returns chronological `ACTIVITY_RESUMED` transitions in `[sinceMs, nowMs]`. */
     fun queryTransitions(ctx: Context, sinceMs: Long, nowMs: Long): List<AppEvent> {
-        if (!hasPermission(ctx) || nowMs <= sinceMs) return emptyList()
+        if (!isEnabled(ctx) || nowMs <= sinceMs) return emptyList()
         return runCatching {
             val usm = ctx.getSystemService(UsageStatsManager::class.java) ?: return emptyList()
             val events = usm.queryEvents(sinceMs, nowMs) ?: return emptyList()

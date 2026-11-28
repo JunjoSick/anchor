@@ -119,6 +119,7 @@ import dev.junjo.anchor.trip.Trips
 import dev.junjo.anchor.ui.AnchorTheme
 import dev.junjo.anchor.ui.DurationDialog
 import dev.junjo.anchor.ui.DurationRow
+import dev.junjo.anchor.ui.EventSheet
 import dev.junjo.anchor.ui.RemindWhenDialog
 import dev.junjo.anchor.ui.ReminderSheet
 import dev.junjo.anchor.ui.rememberNow
@@ -478,6 +479,7 @@ private fun CaptureSheetContent(
     var alarm by rememberSaveable { mutableStateOf(true) }
     var remindPicking by rememberSaveable { mutableStateOf(false) }
     var repeatOpen by rememberSaveable { mutableStateOf(false) }
+    var eventOpen by rememberSaveable { mutableStateOf(false) }
 
     // Focus state
     val timer by FocusTimer.state.collectAsState()
@@ -585,6 +587,13 @@ private fun CaptureSheetContent(
             initialText = text.trim(),
             startOnRepeat = true,
             onDismiss = { repeatOpen = false; onClose() },
+        )
+    }
+    if (eventOpen) {
+        EventSheet(
+            initial = null,
+            initialTitle = text.trim(),
+            onDismiss = { eventOpen = false; onClose() },
         )
     }
     when (focusPicking) {
@@ -873,7 +882,14 @@ private fun CaptureSheetContent(
                     )
                 }
                 TextButton(
+                    onClick = { eventOpen = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text("Date…") }
+                TextButton(
                     onClick = { repeatOpen = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text("Repeat…") }

@@ -25,12 +25,14 @@ object Notifications {
     const val CH_REMINDER_ALARM = "reminder_alarms"
     const val CH_TRIP_HALFWAY = "trip_halfway"
     const val CH_TRIP_STOP = "trip_stop"
+    const val CH_TOMORROW = "tomorrow_briefing"
 
     const val ID_GOALS = 1
     const val ID_TIMER = 2
     const val ID_CUE = 3
     const val ID_DONE = 4
     const val ID_TRIP_ALERT = 5
+    const val ID_TOMORROW = 6
 
     fun createChannels(ctx: Context) {
         // Goal list and running timer: default importance so they show on the lock screen
@@ -97,6 +99,7 @@ object Notifications {
                 ringing(CH_REMINDER_ALARM, "Reminder alarms", "Reminders set to ring like an alarm, until you tap Done or Snooze"),
                 tripChannel(CH_TRIP_HALFWAY, "In&Out halfway", "Short cue halfway through an In&Out trip"),
                 tripChannel(CH_TRIP_STOP, "In&Out time's up", "Cue when an In&Out trip finishes"),
+                quiet(CH_TOMORROW, "Tomorrow briefing", "Silent lock-screen summary of tomorrow's earliest commitment"),
             ),
         )
     }

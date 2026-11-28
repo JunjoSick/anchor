@@ -1,10 +1,12 @@
 package dev.junjo.anchor.data
 
+import dev.junjo.anchor.calendar.CalendarEvent
+import dev.junjo.anchor.calendar.EventStore
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Plain JSON backup of all to-dos, notes and reminders, for switching phones or reinstalling.
+ * Plain JSON backup of all to-dos, notes, reminders and calendar events, for switching phones or reinstalling.
  *
  * Importing merges by id and keeps the newest [updatedAt], so importing onto a fresh install
  * restores everything and importing onto an existing one never wipes newer changes or duplicates
@@ -17,14 +19,16 @@ object Backup {
         val todos: List<Todo>,
         val notes: List<Note>,
         val reminders: List<Reminder>,
+        val events: List<CalendarEvent> = emptyList(),
     )
 
-    data class Summary(val todos: Int, val notes: Int, val reminders: Int) {
+    data class Summary(val todos: Int, val notes: Int, val reminders: Int, val events: Int = 0) {
         fun message(): String {
             val parts = buildList {
                 if (todos > 0) add(if (todos == 1) "1 to-do" else "$todos to-dos")
                 if (notes > 0) add(if (notes == 1) "1 note" else "$notes notes")
                 if (reminders > 0) add(if (reminders == 1) "1 reminder" else "$reminders reminders")
+                if (events > 0) add(if (events == 1) "1 event" else "$events events")
             }
             return if (parts.isEmpty()) "Backup imported (nothing active to restore)"
             else "Restored ${parts.joinToString(", ")}"
@@ -37,11 +41,14 @@ object Backup {
         put("goals", JSONArray().apply { snapshot.todos.forEach { put(it.toJson()) } })
         put("notes", JSONArray().apply { snapshot.notes.forEach { put(it.toJson()) } })
         put("reminders", JSONArray().apply { snapshot.reminders.forEach { put(it.toJson()) } })
+        if (snapshot.events.isNotEmpty()) {
+            put("events", JSONArray().apply { snapshot.events.forEach { put(it.toJson()) } })
+        }
     }.toString(2)
 
     fun fromJson(raw: String): Snapshot {
         val root = JSONObject(raw)
-        require(root.has("goals") || root.has("notes") || root.has("reminders")) {
+        require(root.has("goals") || root.has("notes") || root.has("reminders") || root.has("events")) {
             "Not an Anchor backup file"
         }
         val todos = root.optJSONArray("goals")?.let { a ->
@@ -53,7 +60,10 @@ object Backup {
         val reminders = root.optJSONArray("reminders")?.let { a ->
             List(a.length()) { Reminder.fromJson(a.getJSONObject(it)) }
         } ?: emptyList()
-        return Snapshot(todos, notes, reminders)
+        val events = root.optJSONArray("events")?.let { a ->
+            List(a.length()) { CalendarEvent.fromJson(a.getJSONObject(it)) }
+        } ?: emptyList()
+        return Snapshot(todos, notes, reminders, events)
     }
 
     /** Merges two sync-ready lists by id, keeping whichever copy has the newer [updatedAt]. */
@@ -80,6 +90,7 @@ object Backup {
             todos = TodoStore.todos.value,
             notes = NoteStore.notes.value,
             reminders = ReminderStore.reminders.value,
+            events = EventStore.events.value,
         ),
     )
 
@@ -88,10 +99,12 @@ object Backup {
         TodoStore.merge(snapshot.todos)
         NoteStore.merge(snapshot.notes)
         ReminderStore.merge(snapshot.reminders)
+        EventStore.merge(snapshot.events)
         return Summary(
             todos = snapshot.todos.active().size,
             notes = snapshot.notes.visible().size,
             reminders = ReminderStore.visible(snapshot.reminders, now).size,
+            events = EventStore.active(snapshot.events).size,
         )
     }
 }

@@ -6,8 +6,11 @@ import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -35,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FloatingActionButton
@@ -76,9 +80,12 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -95,6 +102,14 @@ import dev.junjo.anchor.anchor.AnchorPolicy
 import dev.junjo.anchor.anchor.AnchorState
 import dev.junjo.anchor.anchor.AnchorThumbnail
 import dev.junjo.anchor.anchor.Anchors
+import dev.junjo.anchor.calendar.Briefings
+import dev.junjo.anchor.calendar.CalendarChangeJobService
+import dev.junjo.anchor.calendar.DeviceCalendars
+import dev.junjo.anchor.calendar.DeviceEvent
+import dev.junjo.anchor.calendar.EventStore
+import dev.junjo.anchor.calendar.Schedule
+import dev.junjo.anchor.calendar.ScheduleItem
+import dev.junjo.anchor.calendar.ScheduleKind
 import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.data.Checklist
 import dev.junjo.anchor.data.NoteStore
@@ -112,7 +127,10 @@ import dev.junjo.anchor.notify.GoalsNotification
 import dev.junjo.anchor.notify.Notifications
 import dev.junjo.anchor.overlay.FloatingGoals
 import dev.junjo.anchor.timer.FocusTimer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -136,6 +154,8 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     val todos by TodoStore.todos.collectAsStateWithLifecycle()
     val allNotes by NoteStore.notes.collectAsStateWithLifecycle()
     val allReminders by ReminderStore.reminders.collectAsStateWithLifecycle()
+    val allEvents by EventStore.events.collectAsStateWithLifecycle()
+    val hiddenCals by AppPrefs.hiddenCalendarsFlow.collectAsStateWithLifecycle()
     val timer by FocusTimer.state.collectAsStateWithLifecycle()
     val anchor by Anchors.state.collectAsStateWithLifecycle()
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
@@ -143,7 +163,10 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     var remindTodoId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingReminderId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editingEventId by rememberSaveable { mutableStateOf<String?>(null) }
+    var externalAlertTarget by remember { mutableStateOf<DeviceEvent?>(null) }
     var showDone by rememberSaveable { mutableStateOf(false) }
+    var todayAckSerial by rememberSaveable { mutableIntStateOf(0) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -154,9 +177,21 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
         resumes++
         GoalsNotification.update(ctx)
         FloatingGoals.sync(ctx)
+        CalendarChangeJobService.sync(ctx)
     }
+    val zone = remember { ZoneId.systemDefault() }
     val today = remember(resumes) { today() }
-    val date = remember(today) { LocalDate.now().format(DateTimeFormatter.ofPattern("EEE d MMM")) }
+    val todayDate = remember(today) { LocalDate.now(zone) }
+    val date = remember(today) { todayDate.format(DateTimeFormatter.ofPattern("EEE d MMM")) }
+
+    var deviceEvents by remember { mutableStateOf<List<DeviceEvent>>(emptyList()) }
+    LaunchedEffect(resumes, hiddenCals) {
+        val fetched = withContext(Dispatchers.IO) {
+            DeviceCalendars.queryInstances(ctx, todayDate, todayDate.plusDays(7), zone)
+        }
+        deviceEvents = fetched
+        Briefings.evaluateEvening(ctx, prefetchedDeviceEvents = fetched)
+    }
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         GoalsNotification.update(ctx)
@@ -193,10 +228,39 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     val stale = remember(active, resumes) { active.stale() }
     val staleIds = remember(stale) { stale.map { it.id }.toSet() }
     val current = remember(active, staleIds) { active.filterNot { it.id in staleIds } }
-    val comingUp = remember(allReminders, resumes) { ReminderStore.comingUp(allReminders) }
+    val nowMs = remember(resumes, allEvents, allReminders, deviceEvents) { System.currentTimeMillis() }
+    val todaySchedule = remember(todayDate, allEvents, deviceEvents, allReminders, nowMs) {
+        Schedule.forDay(
+            date = todayDate,
+            today = todayDate,
+            localEvents = EventStore.active(allEvents),
+            deviceEvents = deviceEvents,
+            reminders = allReminders,
+            zone = zone,
+            nowMs = nowMs,
+            includeRoutines = true,
+        )
+    }
+    val remainingToday = remember(todaySchedule, nowMs) {
+        Schedule.remainingToday(todaySchedule, nowMs).filter { it.kind != ScheduleKind.ROUTINE }
+    }
+    val imminent = remember(todaySchedule, nowMs) { Schedule.imminentItem(todaySchedule, nowMs) }
+    val horizon = remember(todaySchedule) { todaySchedule.horizonHeadsUps.take(4) }
+    val showMorningBriefing = remember(todayDate, resumes, todayAckSerial, remainingToday, horizon) {
+        (remainingToday.isNotEmpty() || horizon.isNotEmpty()) && Briefings.shouldShowMorningCard(ctx, todayDate, nowMs, zone)
+    }
     val done = remember(todos, today) { todos.doneToday() }
     val notes = remember(allNotes) { allNotes.visible() }
     val shownNotes = remember(notes) { notes.take(HOME_NOTES_LIMIT) }
+
+    fun openScheduleItem(item: ScheduleItem) {
+        when {
+            item.sourceEventId != null -> editingEventId = item.sourceEventId
+            item.sourceReminderId != null -> editingReminderId = item.sourceReminderId
+            item.externalKey != null -> externalAlertTarget = deviceEvents.firstOrNull { it.externalKey == item.externalKey }
+            else -> onOpenReminders()
+        }
+    }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val listState = rememberLazyListState()
@@ -208,39 +272,259 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     val latestCurrent by rememberUpdatedState(current)
     val displayedCurrent = dragOrder ?: current
 
+    // Dedicated 1-tap Sort mode: O(K)/O(N) forward Tap-to-Rank (1, 2, 3...) + 0ms instant ≡ drag.
+    var sortMode by rememberSaveable { mutableStateOf(false) }
+    var sortList by remember { mutableStateOf<List<Todo>>(emptyList()) }
+    var rankedIds by remember { mutableStateOf<List<String>>(emptyList()) }
+    var sortTouchedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var sortDraggedId by remember { mutableStateOf<String?>(null) }
+    var sortDragOffsetY by remember { mutableFloatStateOf(0f) }
+    val isSorting by rememberUpdatedState(sortMode)
+
+    fun enterSort() {
+        if (current.size <= 1) return
+        sortList = current
+        rankedIds = emptyList()
+        sortTouchedIds = emptySet()
+        sortDraggedId = null
+        sortDragOffsetY = 0f
+        sortMode = true
+        scope.launch { listState.scrollToItem(0) }
+    }
+
+    fun exitSort() {
+        sortMode = false
+        sortList = emptyList()
+        rankedIds = emptyList()
+        sortTouchedIds = emptySet()
+        sortDraggedId = null
+        sortDragOffsetY = 0f
+    }
+
+    LaunchedEffect(sortMode, current) {
+        if (!sortMode) return@LaunchedEffect
+        if (current.size <= 1) {
+            exitSort()
+        } else if (sortList.isEmpty()) {
+            sortList = current
+        } else {
+            val currentById = current.associateBy { it.id }
+            val kept = sortList.mapNotNull { currentById[it.id] }
+            val keptIds = kept.map { it.id }.toSet()
+            val added = current.filterNot { it.id in keptIds }
+            val synced = kept + added
+            if (synced != sortList) sortList = synced
+            val validRanked = rankedIds.filter { it in currentById }
+            if (validRanked.size != rankedIds.size) rankedIds = validRanked
+        }
+    }
+
+    BackHandler(enabled = sortMode) { exitSort() }
+
+    val sortFinalOrder = remember(sortList, rankedIds) {
+        val picked = rankedIds.toSet()
+        rankedIds + sortList.map { it.id }.filterNot { it in picked }
+    }
+    val currentIds = remember(current) { current.map { it.id } }
+    val sortDirty = sortMode && sortFinalOrder != currentIds
+
+    fun applySort() {
+        if (!sortMode) return
+        val beforeIds = active.map { it.id }
+        val finalIds = sortFinalOrder
+        val touched = rankedIds.toSet() + sortTouchedIds
+        val changed = finalIds != currentIds
+        exitSort()
+        if (changed) {
+            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+            TodoStore.reorderAll(finalIds, touched)
+            offerUndo("Order updated") { TodoStore.reorderAll(beforeIds) }
+        }
+    }
+
+    fun checkNormalDragSwap(id: String) {
+        val local = dragOrder ?: return
+        val layout = listState.layoutInfo
+        val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: return
+        val idx = local.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val spacing = layout.mainAxisItemSpacing
+        val draggedCenter = draggedInfo.offset + dragOffsetY + draggedInfo.size / 2f
+
+        val nextIdx = (idx + 1).takeIf { it < local.size }
+        val prevIdx = (idx - 1).takeIf { it >= 0 }
+        val nextInfo = nextIdx?.let { ni -> layout.visibleItemsInfo.firstOrNull { it.key == local[ni].id } }
+        val prevInfo = prevIdx?.let { pi -> layout.visibleItemsInfo.firstOrNull { it.key == local[pi].id } }
+
+        if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
+            dragOrder = local.toMutableList().apply { add(nextIdx, removeAt(idx)) }
+            dragOffsetY -= (nextInfo.size + spacing)
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        } else if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
+            dragOrder = local.toMutableList().apply { add(prevIdx, removeAt(idx)) }
+            dragOffsetY += (prevInfo.size + spacing)
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    fun checkSortSwap(id: String) {
+        val local = sortList
+        val layout = listState.layoutInfo
+        val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: return
+        val idx = local.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val spacing = layout.mainAxisItemSpacing
+        val draggedCenter = draggedInfo.offset + sortDragOffsetY + draggedInfo.size / 2f
+
+        val nextIdx = (idx + 1).takeIf { it < local.size }
+        val prevIdx = (idx - 1).takeIf { it >= 0 }
+        val nextInfo = nextIdx?.let { ni -> layout.visibleItemsInfo.firstOrNull { it.key == local[ni].id } }
+        val prevInfo = prevIdx?.let { pi -> layout.visibleItemsInfo.firstOrNull { it.key == local[pi].id } }
+
+        if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
+            sortList = local.toMutableList().apply { add(nextIdx, removeAt(idx)) }
+            sortDragOffsetY -= (nextInfo.size + spacing)
+            sortTouchedIds = sortTouchedIds + id
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        } else if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
+            sortList = local.toMutableList().apply { add(prevIdx, removeAt(idx)) }
+            sortDragOffsetY += (prevInfo.size + spacing)
+            sortTouchedIds = sortTouchedIds + id
+            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    // Smooth continuous edge auto-scroll while dragging (runs only during an active drag).
+    LaunchedEffect(draggedId) {
+        val id = draggedId ?: return@LaunchedEffect
+        while (draggedId == id) {
+            val layout = listState.layoutInfo
+            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id }
+            if (draggedInfo != null) {
+                val itemTop = draggedInfo.offset + dragOffsetY
+                val itemBottom = itemTop + draggedInfo.size
+                val edge = 96f
+                val step = when {
+                    itemBottom > layout.viewportEndOffset - edge -> 14f
+                    itemTop < layout.viewportStartOffset + edge -> -14f
+                    else -> 0f
+                }
+                if (step != 0f) {
+                    val consumed = listState.scrollBy(step)
+                    if (consumed != 0f) {
+                        dragOffsetY += consumed
+                        checkNormalDragSwap(id)
+                    }
+                }
+            }
+            delay(16L)
+        }
+    }
+
+    LaunchedEffect(sortDraggedId) {
+        val id = sortDraggedId ?: return@LaunchedEffect
+        while (sortDraggedId == id) {
+            val layout = listState.layoutInfo
+            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id }
+            if (draggedInfo != null) {
+                val itemTop = draggedInfo.offset + sortDragOffsetY
+                val itemBottom = itemTop + draggedInfo.size
+                val edge = 96f
+                val step = when {
+                    itemBottom > layout.viewportEndOffset - edge -> 14f
+                    itemTop < layout.viewportStartOffset + edge -> -14f
+                    else -> 0f
+                }
+                if (step != 0f) {
+                    val consumed = listState.scrollBy(step)
+                    if (consumed != 0f) {
+                        sortDragOffsetY += consumed
+                        checkSortSwap(id)
+                    }
+                }
+            }
+            delay(16L)
+        }
+    }
+
     // A list keeps its first visible row in place when one is added above it, which would put a
     // timer started from the focus sheet just out of sight. Bring it into view instead.
     LaunchedEffect(timer.isActive) {
-        if (timer.isActive) listState.animateScrollToItem(0)
+        if (timer.isActive && !sortMode) listState.animateScrollToItem(0)
     }
     Scaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("To-do") },
+                navigationIcon = {
+                    if (sortMode) {
+                        IconButton(onClick = ::exitSort, shapes = IconButtonDefaults.shapes()) {
+                            Icon(painterResource(R.drawable.ic_close), contentDescription = "Cancel sorting")
+                        }
+                    }
+                },
+                title = { Text(if (sortMode) "Sort to-dos" else "To-do") },
                 subtitle = {
-                    Text(
-                        when {
-                            active.isEmpty() && done.isEmpty() -> date
-                            active.isEmpty() -> "$date · all clear"
-                            else -> "$date · ${active.size} to do"
-                        },
-                    )
+                    if (sortMode) {
+                        Text(
+                            when {
+                                rankedIds.isNotEmpty() && rankedIds.size == sortList.size -> "All ${sortList.size} ranked · tap Apply"
+                                rankedIds.isNotEmpty() -> "${rankedIds.size} picked · unpicked stay below"
+                                sortDirty -> "Order changed · tap Apply"
+                                else -> "Tap in order (1, 2, 3…) or drag ≡"
+                            },
+                        )
+                    } else {
+                        Text(
+                            when {
+                                active.isEmpty() && done.isEmpty() -> date
+                                active.isEmpty() -> "$date · all clear"
+                                else -> "$date · ${active.size} to do"
+                            },
+                            modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onOpenReminders),
+                        )
+                    }
                 },
                 actions = {
-                    IconButton(onClick = onOpenReminders, shapes = IconButtonDefaults.shapes()) {
-                        Icon(painterResource(R.drawable.ic_bell), contentDescription = "Reminders")
-                    }
-                    IconButton(onClick = { settingsOpen = true }, shapes = IconButtonDefaults.shapes()) {
-                        Icon(painterResource(R.drawable.ic_settings), contentDescription = "Settings")
+                    if (sortMode) {
+                        if (rankedIds.isNotEmpty()) {
+                            TextButton(
+                                onClick = { rankedIds = emptyList() },
+                                shapes = ButtonDefaults.shapes(),
+                            ) { Text("Clear") }
+                        }
+                        TextButton(
+                            onClick = ::applySort,
+                            shapes = ButtonDefaults.shapes(),
+                        ) { Text(if (sortDirty) "Apply" else "Done") }
+                    } else {
+                        if (current.size > 1) {
+                            IconButton(onClick = ::enterSort, shapes = IconButtonDefaults.shapes()) {
+                                Icon(painterResource(R.drawable.ic_sort), contentDescription = "Sort to-dos")
+                            }
+                        }
+                        IconButton(onClick = onOpenReminders, shapes = IconButtonDefaults.shapes()) {
+                            Icon(painterResource(R.drawable.ic_calendar), contentDescription = "Schedule & reminders")
+                        }
+                        IconButton(onClick = { settingsOpen = true }, shapes = IconButtonDefaults.shapes()) {
+                            Icon(painterResource(R.drawable.ic_settings), contentDescription = "Settings")
+                        }
                     }
                 },
                 scrollBehavior = scrollBehavior,
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { QuickAddActivity.open(ctx, QuickAddActivity.Kind.TODO) }) {
-                Icon(painterResource(R.drawable.ic_add), contentDescription = "Add")
+            if (sortMode) {
+                ExtendedFloatingActionButton(
+                    onClick = ::applySort,
+                    icon = { Icon(painterResource(R.drawable.ic_check), contentDescription = null) },
+                    text = { Text(if (sortDirty) "Apply" else "Done") },
+                )
+            } else {
+                FloatingActionButton(onClick = { QuickAddActivity.open(ctx, QuickAddActivity.Kind.TODO) }) {
+                    Icon(painterResource(R.drawable.ic_add), contentDescription = "Add")
+                }
             }
         },
         snackbarHost = { SnackbarHost(snackbar) },
@@ -252,6 +536,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 .pointerInput(Unit) {
                     detectDragGesturesAfterLongPress(
                         onDragStart = { startOffset ->
+                            if (isSorting) return@detectDragGesturesAfterLongPress
                             val list = latestCurrent
                             if (list.size <= 1) return@detectDragGesturesAfterLongPress
                             val ids = list.map { it.id }.toSet()
@@ -267,41 +552,9 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                         },
                         onDrag = { change, dragAmount ->
                             val id = draggedId ?: return@detectDragGesturesAfterLongPress
-                            val local = dragOrder ?: return@detectDragGesturesAfterLongPress
                             change.consume()
                             dragOffsetY += dragAmount.y
-                            val layout = listState.layoutInfo
-                            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id }
-                                ?: return@detectDragGesturesAfterLongPress
-                            val idx = local.indexOfFirst { it.id == id }
-                            if (idx < 0) return@detectDragGesturesAfterLongPress
-                            val spacing = layout.mainAxisItemSpacing
-                            val draggedCenter = draggedInfo.offset + dragOffsetY + draggedInfo.size / 2f
-
-                            val nextIdx = (idx + 1).takeIf { it < local.size }
-                            val prevIdx = (idx - 1).takeIf { it >= 0 }
-                            val nextInfo = nextIdx?.let { ni -> layout.visibleItemsInfo.firstOrNull { it.key == local[ni].id } }
-                            val prevInfo = prevIdx?.let { pi -> layout.visibleItemsInfo.firstOrNull { it.key == local[pi].id } }
-
-                            if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
-                                dragOrder = local.toMutableList().apply { add(nextIdx, removeAt(idx)) }
-                                dragOffsetY -= (nextInfo.size + spacing)
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            } else if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
-                                dragOrder = local.toMutableList().apply { add(prevIdx, removeAt(idx)) }
-                                dragOffsetY += (prevInfo.size + spacing)
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            }
-
-                            // Gentle edge auto-scroll when dragging near viewport top or bottom.
-                            val itemTop = draggedInfo.offset + dragOffsetY
-                            val itemBottom = itemTop + draggedInfo.size
-                            val edge = 96f
-                            if (itemBottom > layout.viewportEndOffset - edge) {
-                                scope.launch { listState.scrollBy(18f) }
-                            } else if (itemTop < layout.viewportStartOffset + edge) {
-                                scope.launch { listState.scrollBy(-18f) }
-                            }
+                            checkNormalDragSwap(id)
                         },
                         onDragEnd = {
                             val id = draggedId
@@ -336,6 +589,63 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
             // Rows in a group sit 2dp apart; sections add their own space around them.
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
+            if (sortMode) {
+                itemsIndexed(sortList, key = { _, t -> t.id }) { i, todo ->
+                    val rankIndex = rankedIds.indexOf(todo.id)
+                    val rank = if (rankIndex >= 0) rankIndex + 1 else null
+                    val isDragging = todo.id == sortDraggedId
+                    val rowModifier = if (isDragging) {
+                        Modifier
+                            .zIndex(1f)
+                            .graphicsLayer {
+                                translationY = sortDragOffsetY
+                                scaleX = 1.02f
+                                scaleY = 1.02f
+                            }
+                    } else {
+                        Modifier.animateItem()
+                    }
+                    SortTodoRow(
+                        todo = todo,
+                        rank = rank,
+                        showHandle = rankedIds.isEmpty(),
+                        refresh = resumes,
+                        shape = segmentShape(i, sortList.size),
+                        elevated = isDragging,
+                        modifier = rowModifier,
+                        onTapRank = {
+                            val next = if (todo.id in rankedIds) rankedIds - todo.id else rankedIds + todo.id
+                            rankedIds = next
+                            val haptic = if (next.size == sortList.size) {
+                                HapticFeedbackConstants.CONFIRM
+                            } else {
+                                HapticFeedbackConstants.CLOCK_TICK
+                            }
+                            view.performHapticFeedback(haptic)
+                        },
+                        onHandleDragStart = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            sortDraggedId = todo.id
+                            sortDragOffsetY = 0f
+                        },
+                        onHandleDragDelta = { dy ->
+                            if (sortDraggedId == todo.id) {
+                                sortDragOffsetY += dy
+                                checkSortSwap(todo.id)
+                            }
+                        },
+                        onHandleDragEnd = {
+                            if (sortDraggedId == todo.id) {
+                                sortDraggedId = null
+                                sortDragOffsetY = 0f
+                            }
+                        },
+                    )
+                }
+                item(key = "fab-space") { Spacer(Modifier.height(80.dp)) }
+                return@LazyColumn
+            }
+
             if (timer.isActive) {
                 item(key = "timer") { TimerCard(timer, Modifier.animateItem().padding(bottom = 16.dp)) }
             }
@@ -374,7 +684,32 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
-            if (displayedCurrent.isEmpty() && stale.isEmpty() && comingUp.isEmpty() && notes.isEmpty()) {
+            if (showMorningBriefing) {
+                item(key = "morning-today") {
+                    MorningTodayCard(
+                        todayItems = remainingToday,
+                        freeGap = todaySchedule.gaps.firstOrNull()?.let { Schedule.formatGap(it, zone) },
+                        horizon = horizon.take(2),
+                        modifier = Modifier.animateItem().padding(bottom = 14.dp),
+                        onOpenSchedule = onOpenReminders,
+                        onGotIt = {
+                            Briefings.acknowledgeToday(ctx, todayDate)
+                            todayAckSerial++
+                        },
+                    )
+                }
+            } else if (imminent != null) {
+                item(key = "imminent") {
+                    ImminentStrip(
+                        item = imminent,
+                        nowMs = nowMs,
+                        modifier = Modifier.animateItem().padding(bottom = 12.dp),
+                        onClick = { openScheduleItem(imminent) },
+                    )
+                }
+            }
+
+            if (displayedCurrent.isEmpty() && stale.isEmpty() && remainingToday.isEmpty() && horizon.isEmpty() && notes.isEmpty()) {
                 item(key = "empty") { EmptyState(Modifier.animateItem()) }
             }
 
@@ -424,11 +759,55 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
-            if (comingUp.isNotEmpty()) {
-                item(key = "coming-up-header") { SectionHeader("Coming up", Modifier.animateItem()) }
-                itemsIndexed(comingUp, key = { _, r -> "coming-${r.id}" }) { i, r ->
-                    ComingUpRow(r, segmentShape(i, comingUp.size), Modifier.animateItem()) {
-                        editingReminderId = r.id
+            if (remainingToday.isNotEmpty() || horizon.isNotEmpty()) {
+                item(key = "coming-up-header") {
+                    Row(Modifier.fillMaxWidth().animateItem(), verticalAlignment = Alignment.CenterVertically) {
+                        SectionHeader(
+                            if (remainingToday.isNotEmpty()) "Today" else "On the horizon",
+                            Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = onOpenReminders,
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.padding(top = 14.dp),
+                        ) { Text("Schedule") }
+                    }
+                }
+                if (remainingToday.isNotEmpty()) {
+                    itemsIndexed(remainingToday, key = { _, it -> "today-${it.id}" }) { i, item ->
+                        HomeScheduleRow(
+                            item = item,
+                            quieter = false,
+                            shape = segmentShape(i, remainingToday.size),
+                            modifier = Modifier.animateItem(),
+                            onOpen = { openScheduleItem(item) },
+                        )
+                    }
+                    todaySchedule.gaps.firstOrNull()?.let { gap ->
+                        item(key = "today-gap") {
+                            Text(
+                                "Open: ${Schedule.formatGap(gap, zone)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.animateItem().padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+                if (horizon.isNotEmpty()) {
+                    if (remainingToday.isNotEmpty()) {
+                        item(key = "horizon-sub") {
+                            SectionHeader("On the horizon", Modifier.animateItem(), topPadding = 10.dp)
+                        }
+                    }
+                    itemsIndexed(horizon, key = { _, it -> "hor-${it.id}" }) { i, item ->
+                        HomeScheduleRow(
+                            item = item,
+                            quieter = true,
+                            shape = segmentShape(i, horizon.size),
+                            modifier = Modifier.animateItem(),
+                            onOpen = { openScheduleItem(item) },
+                        )
                     }
                 }
             }
@@ -593,6 +972,19 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     editingReminder?.let { reminder ->
         key(reminder.id) {
             ReminderSheet(initial = reminder, onDismiss = { editingReminderId = null })
+        }
+    }
+
+    val editingEvent = editingEventId?.let { id -> allEvents.firstOrNull { it.id == id && !it.deleted } }
+    editingEvent?.let { event ->
+        key(event.id) {
+            EventSheet(initial = event, onDismiss = { editingEventId = null })
+        }
+    }
+
+    externalAlertTarget?.let { ext ->
+        key(ext.externalKey) {
+            ExternalEventAlertSheet(event = ext, onDismiss = { externalAlertTarget = null })
         }
     }
 
@@ -783,35 +1175,337 @@ private fun TodoRow(
     }
 }
 
-/** One-off reminders due in the next 24 hours: quieter than active to-dos, tap to edit. */
+/**
+ * Compact priority row shown inside Sort mode:
+ * - Tap the row to pick/unpick its rank (1, 2, 3…) in forward order.
+ * - While no ranks are picked, grab the right-edge handle (≡) for instant 0 ms drag reordering.
+ */
 @Composable
-private fun ComingUpRow(reminder: Reminder, shape: androidx.compose.ui.graphics.Shape, modifier: Modifier, onOpen: () -> Unit) {
-    Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.fillMaxWidth()) {
+private fun SortTodoRow(
+    todo: Todo,
+    rank: Int?,
+    showHandle: Boolean,
+    refresh: Int,
+    shape: androidx.compose.ui.graphics.Shape,
+    elevated: Boolean,
+    modifier: Modifier,
+    onTapRank: () -> Unit,
+    onHandleDragStart: () -> Unit,
+    onHandleDragDelta: (Float) -> Unit,
+    onHandleDragEnd: () -> Unit,
+) {
+    val routineLabel = remember(todo.reminderId, todo.firedAt, refresh) {
+        if (todo.reminderId != null && todo.firedAt != null) sinceLabel(todo.firedAt) else null
+    }
+    val progress = remember(todo.steps) { todo.stepsProgress }
+    val meta = remember(routineLabel, progress) {
+        listOfNotNull(
+            routineLabel?.let { "🔁 $it" },
+            progress?.let { "$it steps" },
+        ).joinToString(" · ").takeIf { it.isNotEmpty() }
+    }
+    val onDragStartState by rememberUpdatedState(onHandleDragStart)
+    val onDragDeltaState by rememberUpdatedState(onHandleDragDelta)
+    val onDragEndState by rememberUpdatedState(onHandleDragEnd)
+    var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val containerColor = when {
+        elevated -> MaterialTheme.colorScheme.surfaceContainerHigh
+        rank != null -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainer
+    }
+    val contentColor = if (rank != null && !elevated) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val subtleColor = if (rank != null && !elevated) {
+        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Surface(
+        shape = shape,
+        color = containerColor,
+        contentColor = contentColor,
+        shadowElevation = if (elevated) 8.dp else 0.dp,
+        modifier = modifier.fillMaxWidth(),
+    ) {
         Row(
-            Modifier.clickable(onClick = onOpen).padding(horizontal = 18.dp, vertical = 14.dp),
+            Modifier.fillMaxWidth().padding(start = 6.dp, end = if (showHandle) 4.dp else 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                painterResource(if (reminder.alarm) R.drawable.ic_bell_ring else R.drawable.ic_bell),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(12.dp))
+            Row(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(14.dp))
+                    .clickable(onClick = onTapRank)
+                    .padding(end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    if (rank != null) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    "$rank",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                    } else {
+                        Surface(
+                            shape = CircleShape,
+                            color = androidx.compose.ui.graphics.Color.Transparent,
+                            border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.size(26.dp),
+                        ) {}
+                    }
+                }
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .padding(
+                            start = 4.dp,
+                            top = if (meta != null) 11.dp else 15.dp,
+                            bottom = if (meta != null) 11.dp else 15.dp,
+                        ),
+                ) {
+                    Text(
+                        todo.text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (meta != null) {
+                        Text(
+                            meta,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = subtleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+            if (showHandle) {
+                Box(
+                    Modifier
+                        .size(48.dp)
+                        .onGloballyPositioned { handleCoords = it }
+                        .pointerInput(todo.id) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                var lastY = handleCoords?.takeIf { it.isAttached }?.localToWindow(down.position)?.y
+                                onDragStartState()
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            break
+                                        }
+                                        val coords = handleCoords?.takeIf { it.isAttached }
+                                        if (coords != null) {
+                                            val curY = coords.localToWindow(change.position).y
+                                            val prev = lastY
+                                            if (prev != null) {
+                                                val dy = curY - prev
+                                                if (dy != 0f) onDragDeltaState(dy)
+                                            }
+                                            lastY = curY
+                                        }
+                                        change.consume()
+                                    }
+                                } finally {
+                                    onDragEndState()
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_drag_handle),
+                        contentDescription = "Drag to reorder",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Silent morning Today overview card: sits above To-dos until the user taps Got it. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun MorningTodayCard(
+    todayItems: List<ScheduleItem>,
+    freeGap: String?,
+    horizon: List<ScheduleItem>,
+    modifier: Modifier,
+    onOpenSchedule: () -> Unit,
+    onGotIt: () -> Unit,
+) {
+    Surface(
+        modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+    ) {
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(painterResource(R.drawable.ic_calendar), contentDescription = null, modifier = Modifier.size(20.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Today", style = MaterialTheme.typography.titleLargeEmphasized, modifier = Modifier.weight(1f))
+                TextButton(onClick = onOpenSchedule, shapes = ButtonDefaults.shapes()) { Text("Schedule") }
+            }
+            if (todayItems.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                todayItems.take(4).forEach { item ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (item.allDay) "All day" else item.startAt?.let { clockTime(it) }.orEmpty(),
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.width(68.dp),
+                        )
+                        Text(
+                            item.title,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+            if (freeGap != null) {
+                Text(
+                    "Open: $freeGap",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            if (horizon.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                horizon.forEach { h ->
+                    Text(
+                        "${h.subtitle}: ${h.title}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                FilledTonalButton(onClick = onGotIt, shapes = ButtonDefaults.shapes()) { Text("Got it") }
+            }
+        }
+    }
+}
+
+/** High-salience 1-line strip surfaced above To-dos whenever a timed event starts within 90 min (or is live). */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun ImminentStrip(
+    item: ScheduleItem,
+    nowMs: Long,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val start = item.startAt ?: return
+    val minsUntil = ((start - nowMs) / 60_000L).toInt()
+    val lead = when {
+        minsUntil <= 0 -> "Now"
+        minsUntil < 60 -> "in ${minsUntil}m"
+        else -> "in ${minsUntil / 60}h ${minsUntil % 60}m"
+    }
+    Surface(
+        modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+    ) {
+        Row(
+            Modifier.clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.ic_calendar), contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(10.dp))
             Text(
-                reminder.text,
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurface,
+                "${clockTime(start)} ${item.title}",
+                style = MaterialTheme.typography.titleSmallEmphasized,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            Spacer(Modifier.width(8.dp))
+            Text(lead, style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+/** Unified Today & Horizon rows below active To-dos: visually subordinate to "things to do shortly". */
+@Composable
+private fun HomeScheduleRow(
+    item: ScheduleItem,
+    quieter: Boolean,
+    shape: androidx.compose.ui.graphics.Shape,
+    modifier: Modifier,
+    onOpen: () -> Unit,
+) {
+    val rightLabel = when {
+        quieter -> item.subtitle.orEmpty()
+        item.allDay -> "All day"
+        item.startAt != null -> clockTime(item.startAt)
+        else -> item.subtitle.orEmpty()
+    }
+    Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.fillMaxWidth()) {
+        Row(
+            Modifier.clickable(onClick = onOpen).padding(horizontal = 18.dp, vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                painterResource(
+                    when (item.kind) {
+                        ScheduleKind.REMINDER_ONCE -> if (item.alarm) R.drawable.ic_bell_ring else R.drawable.ic_bell
+                        else -> R.drawable.ic_calendar
+                    },
+                ),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(17.dp),
+            )
             Spacer(Modifier.width(12.dp))
             Text(
-                comingUpTimeText(reminder.startAt),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                item.title,
+                style = if (quieter) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
+                color = if (quieter) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
+            if (rightLabel.isNotEmpty()) {
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    rightLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

@@ -48,20 +48,37 @@ import androidx.glance.text.TextStyle
 import dev.junjo.anchor.MainActivity
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
+import dev.junjo.anchor.calendar.Briefings
+import dev.junjo.anchor.calendar.CalendarEvent
+import dev.junjo.anchor.calendar.DeviceCalendars
+import dev.junjo.anchor.calendar.DeviceEvent
+import dev.junjo.anchor.calendar.EventStore
+import dev.junjo.anchor.calendar.Schedule
+import dev.junjo.anchor.calendar.ScheduleItem
+import dev.junjo.anchor.calendar.ScheduleKind
+import dev.junjo.anchor.calendar.TomorrowPending
 import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.data.NoteLine
+import dev.junjo.anchor.data.Reminder
+import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
 import dev.junjo.anchor.data.doneToday
 import dev.junjo.anchor.timer.FocusTimer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+import java.time.LocalDate
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 
 /**
- * The home-screen widget, the main way to see to-dos: always in sight, with no need to remember
- * to open anything. Tap the circle to tick a to-do off; tap a checklist to-do's text to expand
- * and tick its sub-steps right from the home screen; tap + to add one.
+ * The home-screen Today -> To-Dos widget: always in sight, with no need to remember to open
+ * anything. Shows upcoming Today events above active To-dos (adapting cleanly to 4x2 or 4x3+),
+ * with 40dp dot-only completion and inline expandable checklists.
  *
  * Class names [GoalsWidgetReceiver], [GoalsWidget] and [ToggleGoalAction] stay as they are so
  * existing pinned home-screen widgets survive app updates without disappearing.
@@ -70,11 +87,30 @@ class GoalsWidget : GlanceAppWidget() {
     override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        // Query offline Android Calendar on Dispatchers.IO before Compose UI composition.
+        val deviceEvents = withContext(Dispatchers.IO) {
+            DeviceCalendars.queryInstances(context, today, today.plusDays(3), zone)
+        }
         provideContent {
             val todos by TodoStore.todos.collectAsState()
+            val events by EventStore.events.collectAsState()
+            val reminders by ReminderStore.reminders.collectAsState()
             val timer by FocusTimer.state.collectAsState()
+            val tomorrowPending by Briefings.tomorrowPending.collectAsState()
             val expandedIds by expandedTodoIds.collectAsState()
-            GlanceTheme { WidgetContent(todos, timer, expandedIds) }
+            GlanceTheme {
+                WidgetContent(
+                    todos = todos,
+                    events = events,
+                    reminders = reminders,
+                    deviceEvents = deviceEvents,
+                    timer = timer,
+                    tomorrowPending = tomorrowPending,
+                    expandedIds = expandedIds,
+                )
+            }
         }
     }
 
@@ -114,8 +150,12 @@ class ToggleStepAction : ActionCallback {
 
 /** How many ticked-off to-dos stay visible on the widget, as a small win and an easy undo. */
 private const val DONE_SHOWN = 3
+private val WIDGET_DATE_FMT = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
 
 private sealed class WidgetRow(val itemId: Long) {
+    class TodayCapsule(val text: String, val urgent: Boolean) : WidgetRow(stableId("today-cap", text))
+    class TodayHeader(val label: String) : WidgetRow(stableId("today-hdr", label))
+    class TodayEntry(val item: ScheduleItem, val isHorizon: Boolean = false) : WidgetRow(stableId("today-item", item.id))
     class Active(val todo: Todo, val expanded: Boolean) : WidgetRow(stableId("todo", todo.id))
     class SubStep(val todoId: String, val index: Int, val item: NoteLine.Item) : WidgetRow(stableId("sub", "$todoId#$index"))
     class Done(val todo: Todo) : WidgetRow(stableId("done", todo.id))
@@ -125,10 +165,66 @@ private fun stableId(prefix: String, key: String): Long =
     (prefix.hashCode().toLong() shl 32) or (key.hashCode().toLong() and 0xffffffffL)
 
 @Composable
-private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State, expandedIds: Set<String>) {
+private fun WidgetContent(
+    todos: List<Todo>,
+    events: List<CalendarEvent>,
+    reminders: List<Reminder>,
+    deviceEvents: List<DeviceEvent>,
+    timer: FocusTimer.State,
+    tomorrowPending: TomorrowPending?,
+    expandedIds: Set<String>,
+) {
+    val ctx = LocalContext.current
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    val nowMs = System.currentTimeMillis()
     val active = todos.active()
     val done = todos.doneToday().take(DONE_SHOWN)
+
+    val todaySchedule = Schedule.forDay(
+        date = today,
+        today = today,
+        localEvents = EventStore.active(events),
+        deviceEvents = deviceEvents,
+        reminders = reminders,
+        zone = zone,
+        nowMs = nowMs,
+        includeRoutines = false,
+    )
+    val remainingToday = Schedule.remainingToday(todaySchedule, nowMs)
+    val nearHorizon = todaySchedule.horizonHeadsUps.take(1)
+
+    // Narrow widgets move TimerChip onto its own line; short widgets (<180dp) collapse Today to a 1-line capsule.
+    val size = LocalSize.current
+    val compact = size.width < 250.dp
+    val short = size.height < 180.dp
+    val btnSize = if (compact) 34.dp else 36.dp
+    val btnRadius = if (compact) 17.dp else 18.dp
+    val dateLabel = today.format(WIDGET_DATE_FMT)
+    val headerText = if (active.isEmpty()) dateLabel else "$dateLabel · ${active.size}"
+
     val rows = buildList {
+        when {
+            remainingToday.isNotEmpty() -> {
+                if (short) {
+                    val first = remainingToday.first()
+                    val t = if (first.allDay) "All day" else first.startAt?.let { clockTime(it) }.orEmpty()
+                    val extra = if (remainingToday.size > 1) " · +${remainingToday.size - 1}" else ""
+                    add(WidgetRow.TodayCapsule("📅 $t ${first.title}$extra".trim(), urgent = false))
+                } else {
+                    add(WidgetRow.TodayHeader(if (remainingToday.size > 3) "Today (+${remainingToday.size - 3} more)" else "Today"))
+                    remainingToday.take(3).forEach { add(WidgetRow.TodayEntry(it)) }
+                }
+            }
+            tomorrowPending != null -> {
+                val t = tomorrowPending.earliest.startAt?.let { clockTime(it) }.orEmpty()
+                add(WidgetRow.TodayCapsule("🌙 Tomorrow $t · ${tomorrowPending.earliest.title}", urgent = true))
+            }
+            !short && nearHorizon.isNotEmpty() -> {
+                add(WidgetRow.TodayEntry(nearHorizon.first(), isHorizon = true))
+            }
+        }
+
         active.forEach { todo ->
             val expanded = todo.hasSteps && todo.id in expandedIds
             add(WidgetRow.Active(todo, expanded))
@@ -140,10 +236,8 @@ private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State, expandedId
         }
         done.forEach { add(WidgetRow.Done(it)) }
     }
-    // Narrow widgets (like 2×2) move the timer chip onto its own line so the title and + never clip.
-    val compact = LocalSize.current.width < 250.dp
-    val btnSize = if (compact) 34.dp else 36.dp
-    val btnRadius = if (compact) 17.dp else 18.dp
+
+    val openScheduleIntent = Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN_SCHEDULE)
 
     Column(
         GlanceModifier
@@ -155,14 +249,13 @@ private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State, expandedId
     ) {
         Row(GlanceModifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (active.isEmpty()) "To-do" else "To-do · ${active.size}",
+                headerText,
                 maxLines = 1,
                 style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 16.sp, fontWeight = FontWeight.Bold),
-                modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity<MainActivity>()),
+                modifier = GlanceModifier.defaultWeight().clickable(actionStartActivity(openScheduleIntent)),
             )
             if (!compact) TimerChip(timer)
             Spacer(GlanceModifier.width(if (compact) 4.dp else 8.dp))
-            val ctx = LocalContext.current
             Box(
                 GlanceModifier
                     .size(btnSize)
@@ -209,7 +302,7 @@ private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State, expandedId
         }
         Spacer(GlanceModifier.height(6.dp))
 
-        if (active.isEmpty() && done.isEmpty()) {
+        if (rows.isEmpty()) {
             Text(
                 "Nothing on your list. Tap + to add something.",
                 style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 14.sp),
@@ -219,12 +312,94 @@ private fun WidgetContent(todos: List<Todo>, timer: FocusTimer.State, expandedId
             LazyColumn(GlanceModifier.fillMaxWidth().defaultWeight()) {
                 items(rows, itemId = { it.itemId }) { row ->
                     when (row) {
+                        is WidgetRow.TodayCapsule -> TodayCapsuleLine(row.text, row.urgent, openScheduleIntent)
+                        is WidgetRow.TodayHeader -> TodaySectionLabel(row.label, openScheduleIntent)
+                        is WidgetRow.TodayEntry -> TodayEntryLine(row.item, row.isHorizon, openScheduleIntent)
                         is WidgetRow.Active -> ActiveTodoLine(row.todo, row.expanded)
                         is WidgetRow.SubStep -> SubStepLine(row.todoId, row.index, row.item)
                         is WidgetRow.Done -> DoneTodoLine(row.todo)
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TodayCapsuleLine(text: String, urgent: Boolean, openSchedule: Intent) {
+    Box(
+        GlanceModifier
+            .fillMaxWidth()
+            .padding(bottom = 6.dp)
+            .cornerRadius(12.dp)
+            .background(if (urgent) GlanceTheme.colors.tertiaryContainer else GlanceTheme.colors.secondaryContainer)
+            .clickable(actionStartActivity(openSchedule))
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Text(
+            text,
+            maxLines = 1,
+            style = TextStyle(
+                color = if (urgent) GlanceTheme.colors.onTertiaryContainer else GlanceTheme.colors.onSecondaryContainer,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun TodaySectionLabel(label: String, openSchedule: Intent) {
+    Text(
+        label,
+        maxLines = 1,
+        style = TextStyle(color = GlanceTheme.colors.primary, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+        modifier = GlanceModifier
+            .fillMaxWidth()
+            .clickable(actionStartActivity(openSchedule))
+            .padding(start = 4.dp, bottom = 2.dp),
+    )
+}
+
+@Composable
+private fun TodayEntryLine(item: ScheduleItem, isHorizon: Boolean, openSchedule: Intent) {
+    val timeText = when {
+        isHorizon -> item.subtitle.orEmpty()
+        item.allDay -> "All day"
+        item.startAt != null -> clockTime(item.startAt)
+        else -> ""
+    }
+    Row(
+        GlanceModifier
+            .fillMaxWidth()
+            .padding(bottom = 3.dp)
+            .cornerRadius(10.dp)
+            .background(if (isHorizon) GlanceTheme.colors.widgetBackground else GlanceTheme.colors.secondaryContainer)
+            .clickable(actionStartActivity(openSchedule))
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            item.title,
+            maxLines = 1,
+            style = TextStyle(
+                color = if (isHorizon) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.onSecondaryContainer,
+                fontSize = 13.sp,
+                fontWeight = if (isHorizon) FontWeight.Normal else FontWeight.Medium,
+            ),
+            modifier = GlanceModifier.defaultWeight(),
+        )
+        if (timeText.isNotEmpty()) {
+            Spacer(GlanceModifier.width(8.dp))
+            Text(
+                timeText,
+                maxLines = 1,
+                style = TextStyle(
+                    color = if (isHorizon) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.primary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                ),
+            )
         }
     }
 }

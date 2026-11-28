@@ -10,7 +10,14 @@ import android.util.Log
 import androidx.glance.appwidget.updateAll
 import dev.junjo.anchor.AnchorApp
 import dev.junjo.anchor.BootReceiver
+import dev.junjo.anchor.calendar.Briefings
+import dev.junjo.anchor.calendar.CalendarChangeJobService
+import dev.junjo.anchor.calendar.DeviceCalendars
+import dev.junjo.anchor.calendar.EventStore
+import dev.junjo.anchor.calendar.Schedule
+import dev.junjo.anchor.data.ReminderStore
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
@@ -19,7 +26,12 @@ object Widgets {
     fun refresh(ctx: Context) {
         val app = ctx.applicationContext
         // Starting a Glance update is not free; skip it when no widget has been placed.
-        if (!isPlaced(app)) return
+        if (!isPlaced(app)) {
+            CalendarChangeJobService.sync(app)
+            return
+        }
+        CalendarChangeJobService.sync(app)
+        DayRollover.schedule(app)
         AnchorApp.scope.launch {
             runCatching { GoalsWidget().updateAll(app) }
                 .onFailure { Log.w("Widgets", "Widget refresh failed", it) }
@@ -40,10 +52,9 @@ object Widgets {
 }
 
 /**
- * One alarm just after midnight, to reset the widget's "done today". It replaces the widget's
- * built-in periodic update, which can't be slower than every 30 minutes (48 wake-ups a day for
- * something that changes once). It is a non-waking alarm: if the phone is asleep at midnight it
- * simply runs when the phone next wakes, which is before anyone can look at the widget anyway.
+ * One non-waking `AlarmManager.RTC` alarm for the soonest widget boundary: next event start/end,
+ * evening Tomorrow transition, or midnight + 5 s (replacing Android's 30-min periodic updates).
+ * If the phone is asleep it simply waits until the next wake, costing 0 Doze wakeups.
  */
 object DayRollover {
     const val ACTION = "dev.junjo.anchor.DAY_ROLLOVER"
@@ -53,12 +64,35 @@ object DayRollover {
         now.toLocalDate().plusDays(1).atStartOfDay(now.zone).toInstant().toEpochMilli() + 5_000
 
     fun schedule(ctx: Context) {
+        val am = ctx.getSystemService(AlarmManager::class.java)
         val intent = PendingIntent.getBroadcast(
             ctx,
             0,
             Intent(ctx, BootReceiver::class.java).setAction(ACTION),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        ctx.getSystemService(AlarmManager::class.java).set(AlarmManager.RTC, nextRun(), intent)
+        am.cancel(intent)
+        if (!Widgets.isPlaced(ctx)) return
+        val zone = ZoneId.systemDefault()
+        val nowZdt = ZonedDateTime.now(zone)
+        val nowMs = nowZdt.toInstant().toEpochMilli()
+        val today = nowZdt.toLocalDate()
+        val todaySchedule = Schedule.forDay(
+            date = today,
+            today = today,
+            localEvents = EventStore.active(),
+            deviceEvents = DeviceCalendars.queryInstances(ctx, today, today, zone),
+            reminders = ReminderStore.reminders.value,
+            zone = zone,
+            nowMs = nowMs,
+            includeRoutines = false,
+        )
+        val at = Schedule.nextWidgetBoundary(
+            todaySchedule = todaySchedule,
+            eveningAtMs = Briefings.todayEveningAt(ctx, today, zone),
+            nextMidnightMs = nextRun(nowZdt),
+            nowMs = nowMs,
+        )
+        am.set(AlarmManager.RTC, at, intent)
     }
 }

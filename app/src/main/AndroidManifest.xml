@@ -24,6 +24,10 @@
     <uses-permission
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
+    <!-- Optional 100% offline read of Android's on-device calendars (zero internet permission). -->
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <!-- Lets the silent Evening Tomorrow card open Clock prefilled to set a morning wake alarm. -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
     <application
         android:name=".AnchorApp"
@@ -169,6 +173,19 @@
         <receiver
             android:name=".anchor.AnchorNudgeReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".calendar.EventAlertReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".calendar.BriefingReceiver"
+            android:exported="false" />
+
+        <service
+            android:name=".calendar.CalendarChangeJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <service
             android:name=".TripTileService"

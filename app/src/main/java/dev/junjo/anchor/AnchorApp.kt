@@ -2,6 +2,10 @@ package dev.junjo.anchor
 
 import android.app.Application
 import dev.junjo.anchor.anchor.Anchors
+import dev.junjo.anchor.calendar.Briefings
+import dev.junjo.anchor.calendar.CalendarAlerts
+import dev.junjo.anchor.calendar.CalendarChangeJobService
+import dev.junjo.anchor.calendar.EventStore
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.NoteStore
 import dev.junjo.anchor.data.ReminderStore
@@ -30,9 +34,14 @@ class AnchorApp : Application() {
         Anchors.catchUp()
         ReminderStore.init(this)
         NoteStore.init(this)
-        // Cheap, and makes sure no reminder is ever left without its alarm.
+        EventStore.init(this)
+        // Cheap, and makes sure no reminder or event alert is ever left without its alarm.
         Reminders.scheduleAll(this)
+        CalendarAlerts.scheduleAll(this)
+        Briefings.scheduleEvening(this)
+        Briefings.evaluateEvening(this)
         DayRollover.schedule(this)
+        CalendarChangeJobService.sync(this)
     }
 
     companion object {

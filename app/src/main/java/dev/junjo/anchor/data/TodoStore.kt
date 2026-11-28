@@ -221,6 +221,28 @@ object TodoStore {
         update { list -> reorderBetween(list, movedId, beforeId, afterId, now) }
     }
 
+    /**
+     * Atomically applies a full or partial top-K order from Sort mode. Untouched items keep their
+     * existing relative order underneath and retain their 3-day staleness timestamps.
+     */
+    fun reorderAll(orderedIds: List<String>, touchedIds: Set<String> = emptySet()) {
+        val now = System.currentTimeMillis()
+        var changed = false
+        synchronized(lock) {
+            val before = _todos.value
+            val next = reorderAll(before, orderedIds, touchedIds, now)
+            if (next !== before) {
+                changed = true
+                _todos.value = next
+                disk.execute { write(next) }
+            }
+        }
+        if (changed) {
+            GoalsNotification.update(appContext)
+            Widgets.refresh(appContext)
+        }
+    }
+
     fun merge(incoming: List<Todo>) {
         if (incoming.isEmpty()) return
         update { prune(Backup.mergeById(it, incoming, Todo::id, Todo::updatedAt)) }

@@ -15,12 +15,28 @@ object AppPrefs {
     private const val FOCUS_MINUTES = "focus_minutes"
     private const val READY_MINUTES = "ready_minutes"
     private const val BUBBLE_NUDGE = "bubble_nudge"
+    private const val ANTI_DRIFT = "anti_drift"
+    private const val MORNING_BRIEFING_MINUTES = "morning_briefing_minutes"
+    private const val EVENING_BRIEFING_MINUTES = "evening_briefing_minutes"
+    private const val TODAY_ACK_DATE = "today_ack_date"
+    private const val TOMORROW_ACK_DATE = "tomorrow_ack_date"
+    private const val HIDDEN_CALENDAR_IDS = "hidden_calendar_ids"
 
     private val _bubbleNudge = MutableStateFlow(false)
     val bubbleNudgeFlow: StateFlow<Boolean> = _bubbleNudge.asStateFlow()
 
+    private val _antiDrift = MutableStateFlow(true)
+    val antiDriftFlow: StateFlow<Boolean> = _antiDrift.asStateFlow()
+
+    private val _hiddenCalendars = MutableStateFlow<Set<Long>>(emptySet())
+    val hiddenCalendarsFlow: StateFlow<Set<Long>> = _hiddenCalendars.asStateFlow()
+
     fun init(ctx: Context) {
-        _bubbleNudge.value = prefs(ctx).getBoolean(BUBBLE_NUDGE, false)
+        val p = prefs(ctx)
+        _bubbleNudge.value = p.getBoolean(BUBBLE_NUDGE, false)
+        _antiDrift.value = p.getBoolean(ANTI_DRIFT, true)
+        _hiddenCalendars.value = p.getStringSet(HIDDEN_CALENDAR_IDS, emptySet())
+            ?.mapNotNull { it.toLongOrNull() }?.toSet().orEmpty()
     }
 
     /** Quick picks in the focus sheet, in minutes; "Other…" covers the rest. */
@@ -45,6 +61,14 @@ object AppPrefs {
         _bubbleNudge.value = on
     }
 
+    /** Whether Anchor anti-drift / automatic app capture is enabled (also requires Usage Access). */
+    fun antiDrift(ctx: Context) = prefs(ctx).getBoolean(ANTI_DRIFT, true)
+
+    fun setAntiDrift(ctx: Context, on: Boolean) {
+        prefs(ctx).edit { putBoolean(ANTI_DRIFT, on) }
+        _antiDrift.value = on
+    }
+
     fun askedNotifications(ctx: Context) = prefs(ctx).getBoolean(ASKED_NOTIFICATIONS, false)
     fun setAskedNotifications(ctx: Context) = prefs(ctx).edit { putBoolean(ASKED_NOTIFICATIONS, true) }
 
@@ -58,4 +82,28 @@ object AppPrefs {
 
     fun setupHidden(ctx: Context) = prefs(ctx).getBoolean(SETUP_HIDDEN, false)
     fun setSetupHidden(ctx: Context, hidden: Boolean) = prefs(ctx).edit { putBoolean(SETUP_HIDDEN, hidden) }
+
+    /** Minutes since midnight when the silent Morning Today card surfaces (default 08:00). */
+    fun morningBriefingMinutes(ctx: Context) = prefs(ctx).getInt(MORNING_BRIEFING_MINUTES, 8 * 60)
+    fun setMorningBriefingMinutes(ctx: Context, minutes: Int) =
+        prefs(ctx).edit { putInt(MORNING_BRIEFING_MINUTES, minutes.coerceIn(0, 23 * 60 + 59)) }
+
+    /** Minutes since midnight when the silent Evening Tomorrow check arms (default 21:00). */
+    fun eveningBriefingMinutes(ctx: Context) = prefs(ctx).getInt(EVENING_BRIEFING_MINUTES, 21 * 60)
+    fun setEveningBriefingMinutes(ctx: Context, minutes: Int) =
+        prefs(ctx).edit { putInt(EVENING_BRIEFING_MINUTES, minutes.coerceIn(0, 23 * 60 + 59)) }
+
+    fun todayAckDate(ctx: Context): String? = prefs(ctx).getString(TODAY_ACK_DATE, null)
+    fun setTodayAckDate(ctx: Context, isoDate: String) = prefs(ctx).edit { putString(TODAY_ACK_DATE, isoDate) }
+
+    fun tomorrowAckDate(ctx: Context): String? = prefs(ctx).getString(TOMORROW_ACK_DATE, null)
+    fun setTomorrowAckDate(ctx: Context, isoDate: String) = prefs(ctx).edit { putString(TOMORROW_ACK_DATE, isoDate) }
+
+    fun hiddenCalendarIds(ctx: Context): Set<Long> = _hiddenCalendars.value
+
+    fun setCalendarVisible(ctx: Context, calendarId: Long, visible: Boolean) {
+        val next = if (visible) _hiddenCalendars.value - calendarId else _hiddenCalendars.value + calendarId
+        _hiddenCalendars.value = next
+        prefs(ctx).edit { putStringSet(HIDDEN_CALENDAR_IDS, next.map { it.toString() }.toSet()) }
+    }
 }

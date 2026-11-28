@@ -1,5 +1,8 @@
 package dev.junjo.anchor.data
 
+import dev.junjo.anchor.calendar.AdvanceAlert
+import dev.junjo.anchor.calendar.CalendarEvent
+import dev.junjo.anchor.calendar.EventRepeat
 import org.junit.Assert.assertEquals
 import org.junit.Assert.fail
 import org.junit.Test
@@ -18,13 +21,16 @@ class BackupTest {
                 Reminder("r1", "Meds", 8, 30, Reminder.ALL_DAYS, enabled = true, addAsGoal = true, createdAt = 3, updatedAt = 4, alarm = true),
                 Reminder("r2", "Leave for the night", 9, 0, days = 0, enabled = true, addAsGoal = true, createdAt = 5, updatedAt = 6, steps = "☐ Keys\n☐ Wallet", onDemand = true),
             ),
+            events = listOf(
+                CalendarEvent("e1", "Dentist", "2026-12-03", startMinute = 570, endMinute = 630, repeat = EventRepeat.NONE, alerts = setOf(AdvanceAlert.DAY_BEFORE_10AM, AdvanceAlert.MORNING_OF), createdAt = 7, updatedAt = 8),
+            ),
         )
         val json = Backup.toJson(snapshot, exportedAt = 999)
         assertEquals(snapshot, Backup.fromJson(json))
         // Backup keeps the v1 top-level keys so old and new versions exchange backups cleanly.
         val obj = org.json.JSONObject(json)
         assertEquals(1, obj.getInt("version"))
-        org.junit.Assert.assertTrue(obj.has("goals") && obj.has("notes") && obj.has("reminders"))
+        org.junit.Assert.assertTrue(obj.has("goals") && obj.has("notes") && obj.has("reminders") && obj.has("events"))
     }
 
     @Test fun importsV052BackupWithoutNewOptionalFields() {
