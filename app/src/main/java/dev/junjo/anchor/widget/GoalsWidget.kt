@@ -153,16 +153,22 @@ private const val DONE_SHOWN = 3
 private val WIDGET_DATE_FMT = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
 
 private sealed class WidgetRow(val itemId: Long) {
-    class TodayCapsule(val text: String, val urgent: Boolean) : WidgetRow(stableId("today-cap", text))
-    class TodayHeader(val label: String) : WidgetRow(stableId("today-hdr", label))
-    class TodayEntry(val item: ScheduleItem, val isHorizon: Boolean = false) : WidgetRow(stableId("today-item", item.id))
-    class Active(val todo: Todo, val expanded: Boolean) : WidgetRow(stableId("todo", todo.id))
-    class SubStep(val todoId: String, val index: Int, val item: NoteLine.Item) : WidgetRow(stableId("sub", "$todoId#$index"))
-    class Done(val todo: Todo) : WidgetRow(stableId("done", todo.id))
+    class TodayCapsule(val text: String, val urgent: Boolean) : WidgetRow(stableId(1, text))
+    class TodayHeader(val label: String) : WidgetRow(stableId(2, label))
+    class TodayEntry(val item: ScheduleItem, val isHorizon: Boolean = false) : WidgetRow(stableId(3, item.id))
+    class Active(val todo: Todo, val expanded: Boolean) : WidgetRow(stableId(4, todo.id))
+    class SubStep(val todoId: String, val index: Int, val item: NoteLine.Item) : WidgetRow(stableId(5, "$todoId#$index"))
+    class Done(val todo: Todo) : WidgetRow(stableId(6, todo.id))
 }
 
-private fun stableId(prefix: String, key: String): Long =
-    (prefix.hashCode().toLong() shl 32) or (key.hashCode().toLong() and 0xffffffffL)
+/**
+ * Small row-kind tag in the high 32 bits, key hash in the low 32 bits. Always non-negative:
+ * Glance's LazyColumn rejects ids at or below -2^62 (reserved for implicit ids) with an
+ * IllegalArgumentException, which turns the whole widget into "Can't show content".
+ * The old `prefix.hashCode() shl 32` put "today-cap" and "today-hdr" in that range.
+ */
+internal fun stableId(kind: Int, key: String): Long =
+    (kind.toLong() shl 32) or (key.hashCode().toLong() and 0xffffffffL)
 
 @Composable
 private fun WidgetContent(
