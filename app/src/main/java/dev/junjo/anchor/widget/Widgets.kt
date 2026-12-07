@@ -9,6 +9,7 @@ import android.content.Intent
 import android.util.Log
 import androidx.glance.appwidget.updateAll
 import dev.junjo.anchor.AnchorApp
+import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.BootReceiver
 import dev.junjo.anchor.calendar.Briefings
 import dev.junjo.anchor.calendar.CalendarChangeJobService
@@ -20,12 +21,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.ZoneId
 import java.time.ZonedDateTime
 
 object Widgets {
     private val refreshLock = Any()
     private var pendingRefresh: Job? = null
+    private val upgradeMutex = Mutex()
 
     /**
      * Redraws every goals widget on the home screen (coalescing rapid bursts like checklist ticks
@@ -46,6 +50,56 @@ object Widgets {
                 delay(80L)
                 runCatching { GoalsWidget().updateAll(app) }
                     .onFailure { Log.w("Widgets", "Widget refresh failed", it) }
+            }
+        }
+    }
+
+    /**
+     * Suspending widget refresh for BroadcastReceivers (`goAsync`) and upgrade recovery so the
+     * broadcast finishes only after Glance has actually pushed fresh RemoteViews. When
+     * [resetHostCache] is true, pushes a `null` update first so the launcher's `AppWidgetHostView`
+     * discards any stale pre-update view hierarchy / `mRemoteContext` before re-inflating.
+     */
+    suspend fun refreshNow(ctx: Context, resetHostCache: Boolean = false): Boolean {
+        val app = ctx.applicationContext
+        synchronized(refreshLock) {
+            pendingRefresh?.cancel()
+            pendingRefresh = null
+        }
+        val manager = AppWidgetManager.getInstance(app)
+        val ids = manager.getAppWidgetIds(component(app))
+        if (ids.isEmpty()) {
+            CalendarChangeJobService.sync(app)
+            return true
+        }
+        CalendarChangeJobService.sync(app)
+        if (resetHostCache) {
+            ids.forEach { id ->
+                runCatching { manager.updateAppWidget(id, null) }
+            }
+            delay(150L)
+        }
+        return runCatching { GoalsWidget().updateAll(app) }
+            .onFailure { Log.w("Widgets", "Widget refreshNow failed", it) }
+            .isSuccess
+    }
+
+    /**
+     * Flushes stale launcher host views once per installed `versionCode` (idempotent across
+     * concurrent `AnchorApp.onCreate` and `MY_PACKAGE_REPLACED` callers). Costs 0 IPC on normal runs.
+     */
+    suspend fun refreshOnUpgradeIfNeeded(ctx: Context, alwaysRefreshIfCurrent: Boolean = false) {
+        val app = ctx.applicationContext
+        upgradeMutex.withLock {
+            val current = runCatching {
+                app.packageManager.getPackageInfo(app.packageName, 0).longVersionCode
+            }.getOrDefault(0L)
+            if (current > 0L && current != AppPrefs.lastWidgetVersionCode(app)) {
+                if (refreshNow(app, resetHostCache = true)) {
+                    AppPrefs.setLastWidgetVersionCode(app, current)
+                }
+            } else if (alwaysRefreshIfCurrent) {
+                refreshNow(app, resetHostCache = false)
             }
         }
     }

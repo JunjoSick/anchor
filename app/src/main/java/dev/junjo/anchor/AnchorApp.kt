@@ -14,6 +14,7 @@ import dev.junjo.anchor.notify.Notifications
 import dev.junjo.anchor.timer.FocusTimer
 import dev.junjo.anchor.trip.Trips
 import dev.junjo.anchor.widget.DayRollover
+import dev.junjo.anchor.widget.Widgets
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +46,7 @@ class AnchorApp : Application() {
             Briefings.evaluateEvening(this@AnchorApp)
             DayRollover.scheduleNow(this@AnchorApp, force = true)
             CalendarChangeJobService.sync(this@AnchorApp)
+            Widgets.refreshOnUpgradeIfNeeded(this@AnchorApp)
         }
     }
 

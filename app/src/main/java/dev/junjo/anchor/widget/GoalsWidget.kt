@@ -1,30 +1,35 @@
 package dev.junjo.anchor.widget
 
 import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.drawable.Icon
+import androidx.annotation.DrawableRes
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
 import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
-import androidx.glance.action.ActionParameters
-import androidx.glance.action.actionParametersOf
-import android.content.Intent
 import androidx.glance.LocalContext
 import androidx.glance.LocalSize
-import androidx.glance.appwidget.SizeMode
-import androidx.glance.appwidget.action.actionStartActivity
+import androidx.glance.action.ActionParameters
+import androidx.glance.action.actionParametersOf
 import androidx.glance.action.actionStartActivity
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.ActionCallback
 import androidx.glance.appwidget.action.actionRunCallback
+import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
 import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
@@ -70,10 +75,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToInt
 
 /**
  * The home-screen Today -> To-Dos widget: always in sight, with no need to remember to open
@@ -151,6 +159,38 @@ class ToggleStepAction : ActionCallback {
 /** How many ticked-off to-dos stay visible on the widget, as a small win and an easy undo. */
 private const val DONE_SHOWN = 3
 private val WIDGET_DATE_FMT = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
+
+/**
+ * Rasterizes the 4 small monochrome widget vectors inside Anchor's own process into ~400 B PNG
+ * [Icon]s (cached once per process lifetime). Because no raw `R.drawable.*` integer crosses IPC,
+ * a launcher's stale `AppWidgetHostView` resource table after an app update can never substitute
+ * shifted icons (e.g. `ic_close` X for `ic_circle`, or `ic_open_in_new` for `ic_note`).
+ */
+private object WidgetIcons {
+    private val cache = ConcurrentHashMap<Int, Icon>()
+
+    fun provider(ctx: Context, @DrawableRes resId: Int): ImageProvider {
+        val icon = cache[resId] ?: rasterize(ctx, resId)?.also { cache.putIfAbsent(resId, it) }
+        return if (icon != null) ImageProvider(icon) else ImageProvider(resId)
+    }
+
+    private fun rasterize(ctx: Context, @DrawableRes resId: Int): Icon? {
+        val drawable = ContextCompat.getDrawable(ctx, resId)?.mutate() ?: return null
+        val px = (24f * ctx.resources.displayMetrics.density).roundToInt().coerceIn(48, 96)
+        val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, px, px)
+            drawable.draw(canvas)
+            val out = ByteArrayOutputStream(512)
+            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+            val bytes = out.toByteArray()
+            Icon.createWithData(bytes, 0, bytes.size)
+        } finally {
+            bmp.recycle()
+        }
+    }
+}
 
 private sealed class WidgetRow(val itemId: Long) {
     class TodayCapsule(val text: String, val urgent: Boolean) : WidgetRow(stableId(1, text))
@@ -275,7 +315,7 @@ private fun WidgetContent(
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    ImageProvider(R.drawable.ic_note),
+                    WidgetIcons.provider(ctx, R.drawable.ic_note),
                     contentDescription = "Write something down",
                     colorFilter = ColorFilter.tint(GlanceTheme.colors.onSecondaryContainer),
                     modifier = GlanceModifier.size(19.dp),
@@ -295,7 +335,7 @@ private fun WidgetContent(
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    ImageProvider(R.drawable.ic_add),
+                    WidgetIcons.provider(ctx, R.drawable.ic_add),
                     contentDescription = "Add",
                     colorFilter = ColorFilter.tint(GlanceTheme.colors.onPrimary),
                     modifier = GlanceModifier.size(21.dp),
@@ -451,6 +491,7 @@ private fun TimerChip(timer: FocusTimer.State, compact: Boolean = false) {
 
 @Composable
 private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
+    val ctx = LocalContext.current
     val masked = todo.isMaskedByDefault
     val progress = if (masked) null else todo.stepsProgress
     val textAction = if (todo.hasSteps && !masked) {
@@ -471,7 +512,7 @@ private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
             contentAlignment = Alignment.Center,
         ) {
             Image(
-                ImageProvider(R.drawable.ic_circle),
+                WidgetIcons.provider(ctx, R.drawable.ic_circle),
                 contentDescription = "Mark done",
                 colorFilter = ColorFilter.tint(GlanceTheme.colors.primary),
                 modifier = GlanceModifier.size(22.dp),
@@ -502,6 +543,7 @@ private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
 
 @Composable
 private fun SubStepLine(todoId: String, index: Int, item: NoteLine.Item) {
+    val ctx = LocalContext.current
     Row(
         GlanceModifier
             .fillMaxWidth()
@@ -510,7 +552,7 @@ private fun SubStepLine(todoId: String, index: Int, item: NoteLine.Item) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(
-            ImageProvider(if (item.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
+            WidgetIcons.provider(ctx, if (item.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
             contentDescription = if (item.checked) "Step done" else "Mark step done",
             colorFilter = ColorFilter.tint(if (item.checked) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.primary),
             modifier = GlanceModifier.size(16.dp),
@@ -530,6 +572,7 @@ private fun SubStepLine(todoId: String, index: Int, item: NoteLine.Item) {
 
 @Composable
 private fun DoneTodoLine(todo: Todo) {
+    val ctx = LocalContext.current
     Row(
         GlanceModifier
             .fillMaxWidth()
@@ -538,7 +581,7 @@ private fun DoneTodoLine(todo: Todo) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Image(
-            ImageProvider(R.drawable.ic_check_circle),
+            WidgetIcons.provider(ctx, R.drawable.ic_check_circle),
             contentDescription = "Done, tap to undo",
             colorFilter = ColorFilter.tint(GlanceTheme.colors.primary),
             modifier = GlanceModifier.size(22.dp),

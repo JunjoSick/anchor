@@ -303,10 +303,10 @@ private enum class CaptureTab(val label: String, val icon: Int) {
     FOCUS("Focus", R.drawable.ic_play),
 }
 
-private enum class TodoPlacement(val label: String) {
-    TODAY_BOTTOM("Today ↓"),
-    TODAY_TOP("Today ↑"),
-    WHENEVER("Whenever"),
+private enum class TodoPlacement(val label: String, val icon: Int) {
+    TODAY_BOTTOM("Today", R.drawable.ic_vertical_align_bottom),
+    TODAY_TOP("Top", R.drawable.ic_vertical_align_top),
+    WHENEVER("Whenever", R.drawable.ic_inbox),
     ;
 
     fun next(): TodoPlacement = when (this) {
@@ -723,23 +723,6 @@ private fun CaptureSheetContent(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                val placeActive = placement != TodoPlacement.TODAY_BOTTOM
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = if (placeActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    contentColor = if (placeActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier
-                                        .heightIn(min = 38.dp)
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable {
-                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                            placement = placement.next()
-                                        },
-                                ) {
-                                    Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
-                                        Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                                    }
-                                }
                                 Surface(
                                     shape = RoundedCornerShape(50),
                                     color = if (todoChecklist) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -790,6 +773,42 @@ private fun CaptureSheetContent(
                                         )
                                         Spacer(Modifier.width(5.dp))
                                         Text("Hide", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                    }
+                                }
+                                Spacer(Modifier.weight(1f))
+                                val placeBg = when (placement) {
+                                    TodoPlacement.TODAY_TOP -> MaterialTheme.colorScheme.primaryContainer
+                                    TodoPlacement.WHENEVER -> MaterialTheme.colorScheme.tertiaryContainer
+                                    TodoPlacement.TODAY_BOTTOM -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                }
+                                val placeFg = when (placement) {
+                                    TodoPlacement.TODAY_TOP -> MaterialTheme.colorScheme.onPrimaryContainer
+                                    TodoPlacement.WHENEVER -> MaterialTheme.colorScheme.onTertiaryContainer
+                                    TodoPlacement.TODAY_BOTTOM -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = placeBg,
+                                    contentColor = placeFg,
+                                    modifier = Modifier
+                                        .heightIn(min = 38.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable {
+                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                            placement = placement.next()
+                                        },
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            painterResource(placement.icon),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                                     }
                                 }
                             }

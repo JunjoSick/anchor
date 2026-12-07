@@ -35,13 +35,18 @@ class BootReceiver : BroadcastReceiver() {
                 Briefings.scheduleEvening(app)
                 GoalsNotification.update(app)
                 FloatingGoals.sync(app)
+                val isUpgrade = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
                 val pending = goAsync()
                 AnchorApp.scope.launch(Dispatchers.IO) {
                     try {
                         Briefings.evaluateEvening(app)
                         CalendarChangeJobService.sync(app, force = true)
                         DayRollover.scheduleNow(app, force = true)
-                        Widgets.refresh(app)
+                        if (isUpgrade) {
+                            Widgets.refreshOnUpgradeIfNeeded(app, alwaysRefreshIfCurrent = true)
+                        } else {
+                            Widgets.refreshNow(app)
+                        }
                     } finally {
                         pending.finish()
                     }
@@ -59,7 +64,7 @@ class BootReceiver : BroadcastReceiver() {
                 AnchorApp.scope.launch(Dispatchers.IO) {
                     try {
                         DayRollover.scheduleNow(app, force = true)
-                        Widgets.refresh(app)
+                        Widgets.refreshNow(app)
                     } finally {
                         pending.finish()
                     }
@@ -70,7 +75,7 @@ class BootReceiver : BroadcastReceiver() {
                 AnchorApp.scope.launch(Dispatchers.IO) {
                     try {
                         DayRollover.scheduleNow(app, force = true)
-                        Widgets.refresh(app)
+                        Widgets.refreshNow(app)
                     } finally {
                         pending.finish()
                     }

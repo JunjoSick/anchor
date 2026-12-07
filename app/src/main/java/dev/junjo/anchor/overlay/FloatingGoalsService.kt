@@ -9,8 +9,16 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
 import android.os.PowerManager
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.graphics.lerp
 import androidx.core.content.ContextCompat
@@ -117,6 +125,7 @@ import dev.junjo.anchor.calendar.TomorrowStopCard
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
+import dev.junjo.anchor.data.whenever
 import dev.junjo.anchor.formatDuration
 import dev.junjo.anchor.notify.GoalsNotification
 import dev.junjo.anchor.notify.Notifications
@@ -1162,6 +1171,7 @@ private fun Bubble(
     val tomorrowPending by Briefings.tomorrowPending.collectAsState()
     val nudge by AppPrefs.bubbleNudgeFlow.collectAsState()
     val active = todos.active()
+    val whenever = todos.whenever()
     val anchorUrgent = anchor.isActive && anchor.phase != AnchorPhase.ON_APP
 
     // Priority stack: 1. In&Out Trip -> 2. Anchor (AWAY/STOP) -> 3. #4 Reminder Nudge ->
@@ -1284,6 +1294,7 @@ private fun Bubble(
         expanded -> Box(Modifier.padding(8.dp)) {
             ExpandedList(
                 active = active,
+                whenever = whenever,
                 timer = timer,
                 maxHeight = maxListHeight,
                 nudgeActive = reminderNudge != null,
@@ -1349,49 +1360,54 @@ private fun NudgePill(
     }
 }
 
-/** Compact in-overlay confirmation bar with 1-tap Undo (never prints secret spoiler titles). */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+/**
+ * Slim 30dp capsule Undo chip: sits inline in ExpandedList's header (0dp height jump) or
+ * hangs whisper-light under the collapsed pill if folded mid-4s. Never prints secret titles.
+ */
 @Composable
 private fun BubbleToastBar(
     toast: BubbleToast,
     onDismiss: () -> Unit,
+    inline: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
+    val view = LocalView.current
+    val label = when {
+        toast.undo == null -> toast.message
+        toast.message.startsWith("Done") -> "Undo"
+        else -> "${toast.message} · Undo"
+    }
     Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.inverseSurface,
-        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
-        shadowElevation = 4.dp,
-        modifier = modifier,
+        shape = RoundedCornerShape(50),
+        color = if (inline) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.inverseSurface,
+        contentColor = if (inline) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.inverseOnSurface,
+        shadowElevation = if (inline) 0.dp else 4.dp,
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .clickable {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                toast.undo?.invoke()
+                onDismiss()
+            },
     ) {
         Row(
-            Modifier.padding(start = 12.dp, end = if (toast.undo != null) 4.dp else 12.dp, top = 4.dp, bottom = 4.dp),
+            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (toast.undo != null) {
+                Icon(
+                    painterResource(R.drawable.ic_undo),
+                    contentDescription = "Undo",
+                    modifier = Modifier.size(14.dp),
+                )
+                Spacer(Modifier.width(5.dp))
+            }
             Text(
-                toast.message,
-                style = MaterialTheme.typography.labelLarge,
+                label,
+                style = MaterialTheme.typography.labelMedium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
             )
-            toast.undo?.let { undo ->
-                Spacer(Modifier.width(8.dp))
-                TextButton(
-                    onClick = {
-                        undo()
-                        onDismiss()
-                    },
-                    contentPadding = PaddingValues(horizontal = 8.dp),
-                    shapes = ButtonDefaults.shapes(),
-                ) {
-                    Text(
-                        "Undo",
-                        color = MaterialTheme.colorScheme.inversePrimary,
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-            }
         }
     }
 }
@@ -1535,6 +1551,7 @@ private fun Pill(active: List<Todo>, timer: FocusTimer.State, touch: Modifier) {
 @Composable
 private fun ExpandedList(
     active: List<Todo>,
+    whenever: List<Todo>,
     timer: FocusTimer.State,
     maxHeight: Dp,
     nudgeActive: Boolean,
@@ -1551,6 +1568,20 @@ private fun ExpandedList(
     onTuck: () -> Unit,
 ) {
     val view = LocalView.current
+    val scrollState = rememberScrollState()
+    // Opens Whenever automatically only when you pop open the bubble with Today already clear;
+    // otherwise stays whisper-quiet & collapsed (and auto-resets whenever the bubble folds).
+    var showWhenever by remember { mutableStateOf(active.isEmpty() && whenever.isNotEmpty()) }
+    var userExpandedWhenever by remember { mutableStateOf(false) }
+    LaunchedEffect(showWhenever, userExpandedWhenever) {
+        if (showWhenever && userExpandedWhenever && active.isNotEmpty()) {
+            delay(140L)
+            if (scrollState.maxValue > scrollState.value) {
+                scrollState.animateScrollTo((scrollState.value + 160).coerceAtMost(scrollState.maxValue))
+            }
+            userExpandedWhenever = false
+        }
+    }
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1558,15 +1589,27 @@ private fun ExpandedList(
         modifier = Modifier.width(252.dp).heightIn(max = maxHeight),
     ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
-            // The title is the drag handle, so the list and buttons stay easy to tap.
+            // The title is the drag handle; temporarily morphs into a slim inline Undo pill (0dp layout shift).
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    if (active.isEmpty()) "To-do" else "To-do · ${active.size}",
-                    style = MaterialTheme.typography.titleMediumEmphasized,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = drag.weight(1f).padding(start = 6.dp, top = 10.dp, bottom = 10.dp),
-                )
+                Box(drag.weight(1f).padding(start = 6.dp, top = 6.dp, bottom = 6.dp), contentAlignment = Alignment.CenterStart) {
+                    AnimatedContent(
+                        targetState = bubbleToast,
+                        transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(110)) },
+                        label = "bubble-header-undo",
+                    ) { toast ->
+                        if (toast != null) {
+                            BubbleToastBar(toast, onDismiss = onDismissToast, inline = true)
+                        } else {
+                            Text(
+                                if (active.isEmpty()) "To-do" else "To-do · ${active.size}",
+                                style = MaterialTheme.typography.titleMediumEmphasized,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
                 IconButton(
                     onClick = onOpenApp,
                     shapes = IconButtonDefaults.shapes(),
@@ -1587,7 +1630,7 @@ private fun ExpandedList(
 
             // Middle content scrolls when the viewport is short (e.g. landscape), keeping the
             // drag handle above and the Goal / Note / Open actions below always reachable.
-            Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(scrollState)) {
             if (timer.isActive) {
                 val readyPhase = timer.phase == FocusTimer.Phase.READY
                 Surface(
@@ -1656,149 +1699,109 @@ private fun ExpandedList(
 
             if (active.isEmpty()) {
                 Text(
-                    "Nothing on the list.",
+                    if (whenever.isEmpty()) "Nothing on the list." else "All clear for today.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(8.dp),
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = if (whenever.isEmpty()) 8.dp else 4.dp),
                 )
             }
             var expandedIds by remember { mutableStateOf(emptySet<String>()) }
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                active.forEachIndexed { i, todo ->
-                    val isRevealed = todo.id in revealedIds
-                    val isMasked = todo.isMaskedByDefault && !isRevealed
-                    // Clean 2-state tap for spoilers: 1st tap reveals + expands, 2nd tap re-hides + collapses.
-                    val isExpanded = if (todo.isMaskedByDefault) isRevealed else todo.id in expandedIds
-                    val items = remember(todo.steps) { todo.checklistItems }
-                    val progress = remember(todo.steps) { todo.stepsProgress }
-                    Surface(
-                        shape = segmentShape(i, active.size),
-                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                        modifier = Modifier.fillMaxWidth(),
+            if (active.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    active.forEachIndexed { i, todo ->
+                        val isRevealed = todo.id in revealedIds
+                        BubbleTodoRow(
+                            todo = todo,
+                            shape = segmentShape(i, active.size),
+                            isWhenever = false,
+                            isRevealed = isRevealed,
+                            isExpanded = if (todo.isMaskedByDefault) isRevealed else todo.id in expandedIds,
+                            onToggleReveal = { onToggleReveal(todo.id) },
+                            onToggleExpand = {
+                                expandedIds = if (todo.id in expandedIds) expandedIds - todo.id else expandedIds + todo.id
+                            },
+                            onToast = onToast,
+                            onTrailingAction = { onFocus(todo) },
+                        )
+                    }
+                }
+            }
+
+            // Quiet collapsible Whenever drawer right below Today (0dp when empty, auto-resets on fold).
+            if (whenever.isNotEmpty()) {
+                val chevronDeg by animateFloatAsState(
+                    targetValue = if (showWhenever) 180f else 0f,
+                    animationSpec = tween(180),
+                    label = "whenever-chevron",
+                )
+                Spacer(Modifier.height(if (active.isEmpty()) 2.dp else 6.dp))
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            val opening = !showWhenever
+                            showWhenever = opening
+                            if (opening) userExpandedWhenever = true
+                        }
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_inbox),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        "Whenever · ${whenever.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        painterResource(R.drawable.ic_expand_more),
+                        contentDescription = if (showWhenever) "Hide Whenever" else "Show Whenever",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp).rotate(chevronDeg),
+                    )
+                }
+                AnimatedVisibility(
+                    visible = showWhenever,
+                    enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                    exit = shrinkVertically(tween(150)) + fadeOut(tween(110)),
+                ) {
+                    Column(
+                        Modifier.padding(top = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Column(Modifier.fillMaxWidth()) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                // Only tapping the circle completes the to-do (with 4s Undo bar).
-                                Box(
-                                    Modifier
-                                        .size(44.dp)
-                                        .clip(CircleShape)
-                                        .clickable {
-                                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                            TodoStore.setDone(todo.id, true)
-                                            onToast("Done ✓") { TodoStore.setDone(todo.id, false) }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_circle),
-                                        contentDescription = "Mark done",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(21.dp),
-                                    )
-                                }
-                                // Tap text: peek/re-hide (if private) or expand/collapse. Long-press text: toggle Hide/Spoiler.
-                                Column(
-                                    Modifier
-                                        .weight(1f)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .combinedClickable(
-                                            onClick = {
-                                                if (todo.isMaskedByDefault) {
-                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                                    onToggleReveal(todo.id)
-                                                } else {
-                                                    expandedIds = if (isExpanded) expandedIds - todo.id else expandedIds + todo.id
-                                                }
-                                            },
-                                            onLongClick = {
-                                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                                val prev = todo.spoiler
-                                                val next = !prev
-                                                TodoStore.setSpoiler(todo.id, next)
-                                                if (next && isRevealed) onToggleReveal(todo.id)
-                                                onToast(if (next) "Hidden" else "Visible") { TodoStore.setSpoiler(todo.id, prev) }
-                                            },
-                                        )
-                                        .padding(horizontal = 2.dp, vertical = 8.dp),
-                                ) {
-                                    Text(
-                                        todo.displayText(revealed = !isMasked),
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = if (isMasked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                                        maxLines = if (isExpanded) Int.MAX_VALUE else 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                    if (!isMasked && progress != null) {
-                                        Text(
-                                            "$progress done",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
-                                }
-                                IconButton(
-                                    onClick = { onFocus(todo) },
-                                    shapes = IconButtonDefaults.shapes(),
-                                    modifier = Modifier.size(40.dp),
-                                ) {
-                                    Icon(
-                                        painterResource(R.drawable.ic_play),
-                                        contentDescription = "Focus on this",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp),
-                                    )
-                                }
-                            }
-                            if (!isMasked && isExpanded && items.isNotEmpty()) {
-                                Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 8.dp, bottom = 6.dp)) {
-                                    items.forEachIndexed { idx, step ->
-                                        Row(
-                                            Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .clickable {
-                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                                    val res = TodoStore.toggleStep(todo.id, idx)
-                                                    if (res?.completedParent == true) {
-                                                        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                                        onToast("Done ✓") {
-                                                            TodoStore.restoreSteps(todo.id, res.previousSteps, markActive = true)
-                                                        }
-                                                    }
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 5.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            Icon(
-                                                painterResource(if (step.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
-                                                contentDescription = if (step.checked) "Step done" else "Mark step done",
-                                                tint = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                            Spacer(Modifier.width(8.dp))
-                                            Text(
-                                                step.text,
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                                                textDecoration = if (step.checked) TextDecoration.LineThrough else TextDecoration.None,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        whenever.forEachIndexed { i, todo ->
+                            val isRevealed = todo.id in revealedIds
+                            BubbleTodoRow(
+                                todo = todo,
+                                shape = segmentShape(i, whenever.size),
+                                isWhenever = true,
+                                isRevealed = isRevealed,
+                                isExpanded = if (todo.isMaskedByDefault) isRevealed else todo.id in expandedIds,
+                                onToggleReveal = { onToggleReveal(todo.id) },
+                                onToggleExpand = {
+                                    expandedIds = if (todo.id in expandedIds) expandedIds - todo.id else expandedIds + todo.id
+                                },
+                                onToast = onToast,
+                                onTrailingAction = {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    TodoStore.setLater(todo.id, false)
+                                    onToast("Today") { TodoStore.setLater(todo.id, true) }
+                                },
+                            )
                         }
                     }
                 }
             }
-            }
-
-            bubbleToast?.let { toast ->
-                Spacer(Modifier.height(6.dp))
-                BubbleToastBar(toast, onDismiss = onDismissToast, modifier = Modifier.fillMaxWidth())
             }
 
             Spacer(Modifier.height(6.dp))
@@ -1841,6 +1844,146 @@ private fun ExpandedList(
                     Icon(painterResource(R.drawable.ic_trip), contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(2.dp))
                     Text("In&Out", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
+@Composable
+private fun BubbleTodoRow(
+    todo: Todo,
+    shape: androidx.compose.ui.graphics.Shape,
+    isWhenever: Boolean,
+    isRevealed: Boolean,
+    isExpanded: Boolean,
+    onToggleReveal: () -> Unit,
+    onToggleExpand: () -> Unit,
+    onToast: (String, (() -> Unit)?) -> Unit,
+    onTrailingAction: () -> Unit,
+) {
+    val view = LocalView.current
+    val isMasked = todo.isMaskedByDefault && !isRevealed
+    val items = remember(todo.steps) { todo.checklistItems }
+    val progress = remember(todo.steps) { todo.stepsProgress }
+    Surface(
+        shape = shape,
+        color = if (isWhenever) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // Only tapping the circle completes the to-do (with 4s inline Undo pill).
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            TodoStore.setDone(todo.id, true)
+                            onToast("Done ✓") { TodoStore.setDone(todo.id, false) }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_circle),
+                        contentDescription = "Mark done",
+                        tint = if (isWhenever) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(if (isWhenever) 19.dp else 21.dp),
+                    )
+                }
+                // Tap text: peek/re-hide (if private) or expand/collapse. Long-press text: toggle Hide/Spoiler.
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .combinedClickable(
+                            onClick = {
+                                if (todo.isMaskedByDefault) {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    onToggleReveal()
+                                } else {
+                                    onToggleExpand()
+                                }
+                            },
+                            onLongClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                val prev = todo.spoiler
+                                val next = !prev
+                                TodoStore.setSpoiler(todo.id, next)
+                                if (next && isRevealed) onToggleReveal()
+                                onToast(if (next) "Hidden" else "Visible") { TodoStore.setSpoiler(todo.id, prev) }
+                            },
+                        )
+                        .padding(horizontal = 2.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        todo.displayText(revealed = !isMasked),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (isMasked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                        maxLines = if (isExpanded) Int.MAX_VALUE else 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!isMasked && progress != null) {
+                        Text(
+                            "$progress done",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onTrailingAction,
+                    shapes = IconButtonDefaults.shapes(),
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(
+                        painterResource(if (isWhenever) R.drawable.ic_arrow_upward else R.drawable.ic_play),
+                        contentDescription = if (isWhenever) "Move to Today" else "Focus on this",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(if (isWhenever) 18.dp else 20.dp),
+                    )
+                }
+            }
+            if (!isMasked && isExpanded && items.isNotEmpty()) {
+                Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 8.dp, bottom = 6.dp)) {
+                    items.forEachIndexed { idx, step ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    val res = TodoStore.toggleStep(todo.id, idx)
+                                    if (res?.completedParent == true) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                        onToast("Done ✓") {
+                                            TodoStore.restoreSteps(todo.id, res.previousSteps, markActive = true)
+                                        }
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                painterResource(if (step.checked) R.drawable.ic_check_circle else R.drawable.ic_circle),
+                                contentDescription = if (step.checked) "Step done" else "Mark step done",
+                                tint = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                step.text,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (step.checked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                textDecoration = if (step.checked) TextDecoration.LineThrough else TextDecoration.None,
+                            )
+                        }
+                    }
                 }
             }
         }

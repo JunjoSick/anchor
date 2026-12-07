@@ -22,6 +22,7 @@ object AppPrefs {
     private const val TODAY_ACK_DATE = "today_ack_date"
     private const val TOMORROW_ACK_DATE = "tomorrow_ack_date"
     private const val HIDDEN_CALENDAR_IDS = "hidden_calendar_ids"
+    private const val LAST_WIDGET_VERSION_CODE = "last_widget_version_code"
 
     private val _bubbleNudge = MutableStateFlow(false)
     val bubbleNudgeFlow: StateFlow<Boolean> = _bubbleNudge.asStateFlow()
@@ -119,4 +120,9 @@ object AppPrefs {
         _hiddenCalendars.value = next
         prefs(ctx).edit { putStringSet(HIDDEN_CALENDAR_IDS, next.map { it.toString() }.toSet()) }
     }
+
+    /** Last app versionCode that flushed & redrew home-screen widgets (prevents stale launcher RemoteViews). */
+    fun lastWidgetVersionCode(ctx: Context): Long = prefs(ctx).getLong(LAST_WIDGET_VERSION_CODE, 0L)
+    fun setLastWidgetVersionCode(ctx: Context, versionCode: Long) =
+        prefs(ctx).edit { putLong(LAST_WIDGET_VERSION_CODE, versionCode) }
 }
