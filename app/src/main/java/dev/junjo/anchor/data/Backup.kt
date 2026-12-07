@@ -101,7 +101,7 @@ object Backup {
         ReminderStore.merge(snapshot.reminders)
         EventStore.merge(snapshot.events)
         return Summary(
-            todos = snapshot.todos.active().size,
+            todos = snapshot.todos.allOpen().size,
             notes = snapshot.notes.visible().size,
             reminders = ReminderStore.visible(snapshot.reminders, now).size,
             events = EventStore.active(snapshot.events).size,

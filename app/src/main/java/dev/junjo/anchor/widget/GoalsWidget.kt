@@ -232,7 +232,7 @@ private fun WidgetContent(
         }
 
         active.forEach { todo ->
-            val expanded = todo.hasSteps && todo.id in expandedIds
+            val expanded = todo.hasSteps && !todo.isMaskedByDefault && todo.id in expandedIds
             add(WidgetRow.Active(todo, expanded))
             if (expanded) {
                 todo.checklistItems.forEachIndexed { idx, step ->
@@ -451,8 +451,9 @@ private fun TimerChip(timer: FocusTimer.State, compact: Boolean = false) {
 
 @Composable
 private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
-    val progress = todo.stepsProgress
-    val textAction = if (todo.hasSteps) {
+    val masked = todo.isMaskedByDefault
+    val progress = if (masked) null else todo.stepsProgress
+    val textAction = if (todo.hasSteps && !masked) {
         actionRunCallback<ToggleExpandTodoAction>(actionParametersOf(GoalIdKey to todo.id))
     } else {
         actionStartActivity<MainActivity>()
@@ -484,7 +485,7 @@ private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
                 .padding(vertical = 4.dp),
         ) {
             Text(
-                todo.text,
+                todo.displayText(revealed = false),
                 maxLines = if (expanded) 4 else 2,
                 style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp),
             )
@@ -544,7 +545,7 @@ private fun DoneTodoLine(todo: Todo) {
         )
         Spacer(GlanceModifier.width(12.dp))
         Text(
-            todo.text,
+            todo.displayText(revealed = false),
             maxLines = 2,
             style = TextStyle(
                 color = GlanceTheme.colors.onSurfaceVariant,

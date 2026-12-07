@@ -1,5 +1,7 @@
 package dev.junjo.anchor.data
 
+import dev.junjo.anchor.TestClocks.ROME
+import dev.junjo.anchor.TestClocks.at
 import dev.junjo.anchor.reminders.Reminders
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -77,5 +79,53 @@ class ReminderTest {
             Reminder("once-old", "Past", 8, 0, createdAt = 1, updatedAt = now, startAt = now - ReminderStore.ONCE_KEEP_MS - 1, once = true),
         )
         assertEquals(listOf("active-old", "del-recent", "once-recent"), ReminderStore.prune(list, now).map { it.id })
+    }
+
+    @Test fun perDayCustomTimesScheduleFormatNormalizeAndRoundTrip() {
+        val weekendOverrides = mapOf(
+            DayOfWeek.SATURDAY to 10 * 60 + 30,
+            DayOfWeek.SUNDAY to 10 * 60 + 30,
+        )
+        val meds = Reminder(
+            id = "meds",
+            text = "Take meds",
+            hour = 8,
+            minute = 0,
+            days = Reminder.ALL_DAYS,
+            createdAt = 1,
+            updatedAt = 2,
+            nudgeMinutes = 15,
+            dayTimes = weekendOverrides,
+        )
+        assertTrue(meds.hasDayTimeOverrides)
+        assertTrue(meds.daysText, meds.daysText.contains("Mon–Fri") && meds.daysText.contains("Sat–Sun"))
+
+        // Friday 2026-12-04 09:00 -> next is Saturday 10:30 (not 08:00!).
+        val friMorning = at(ROME, "2026-12-04T09:00")
+        assertEquals(at(ROME, "2026-12-05T10:30").toInstant().toEpochMilli(), Reminders.next(meds, friMorning))
+
+        // Sunday 2026-12-06 11:00 -> next is Monday 08:00.
+        val sunLate = at(ROME, "2026-12-06T11:00")
+        assertEquals(at(ROME, "2026-12-07T08:00").toInstant().toEpochMilli(), Reminders.next(meds, sunLate))
+
+        // JSON round trip preserves nudgeMinutes & dayTimes.
+        assertEquals(meds, Reminder.fromJson(JSONObject(meds.toJson().toString())))
+
+        // Normalizing when all enabled days share one override time promotes it to base clock.
+        val (h, m, clean) = Reminder.normalizeDayTimes(
+            baseHour = 8,
+            baseMinute = 0,
+            days = Reminder.WEEKEND,
+            overrides = weekendOverrides,
+        )
+        assertEquals(10, h)
+        assertEquals(30, m)
+        assertTrue(clean.isEmpty())
+
+        // resolveOccurrence deduplicates open to-dos with matching text even from another routine ID.
+        val open = listOf(Todo("t1", "Take meds", "2026-12-05", 1, 1, reminderId = "other-id", firedAt = 50))
+        val decision = Reminders.resolveOccurrence(open, "meds", "Take meds", now = 100)
+        assertTrue(decision is Reminders.Occurrence.Reuse)
+        assertEquals("t1", (decision as Reminders.Occurrence.Reuse).todoId)
     }
 }

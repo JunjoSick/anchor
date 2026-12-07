@@ -150,7 +150,7 @@ class ScheduleTest {
         assertEquals(7, (tonightRes as WakeAlarmStatus.MissingOrLate).suggestedHour)
         assertEquals(30, tonightRes.suggestedMinute)
 
-        // Bug B: Anchor's own alarm (even when creatorPackage is null on OEM) MUST NOT satisfy wake check!
+        // Bug B: Anchor's own alarm sooner than the event masks Android's single nextAlarmClock slot -> neutral MaskedByAnchor!
         val ownAlarmAt = ms("2026-11-29T07:00")
         val ownRes = Schedule.verifyWakeAlarm(
             nextAlarmTriggerMs = ownAlarmAt + 1_000L,
@@ -161,7 +161,19 @@ class ScheduleTest {
             earliestEventStartAt = earliest,
             zone = ROME,
         )
-        assertTrue(ownRes is WakeAlarmStatus.MissingOrLate)
+        assertTrue(ownRes is WakeAlarmStatus.MaskedByAnchor)
+
+        // Anchor's own alarm AFTER the earliest event proves no wake alarm exists before the event -> MissingOrLate!
+        val ownLate = Schedule.verifyWakeAlarm(
+            nextAlarmTriggerMs = ms("2026-11-29T10:00"),
+            creatorPackage = ownPkg,
+            ownPackage = ownPkg,
+            ownAlarmTimesMs = emptyList(),
+            tomorrowDate = tomorrow,
+            earliestEventStartAt = earliest,
+            zone = ROME,
+        )
+        assertTrue(ownLate is WakeAlarmStatus.MissingOrLate)
 
         // Valid clock alarm at 07:15 passes!
         val valid = Schedule.verifyWakeAlarm(
@@ -226,5 +238,43 @@ class ScheduleTest {
             updatedAt = 999L,
         )
         assertEquals(ext, ExternalEventAlerts.fromJson(JSONObject(ext.toJson().toString())))
+    }
+
+    @Test fun tomorrowEarliestIgnoresOneOffRemindersAndTargetsEventsOnly() {
+        val today = LocalDate.of(2026, 12, 6)
+        val tomorrow = LocalDate.of(2026, 12, 7)
+        val nowMs = ms("2026-12-06T21:00")
+        val oneOff930 = Reminder.once("Call bank", ms("2026-12-07T09:30"), alarm = true)
+        val event1030 = event(id = "e1", title = "Dentist", date = "2026-12-07", startMinute = 10 * 60 + 30, endMinute = 11 * 60)
+
+        val sched = Schedule.forDay(
+            date = tomorrow,
+            today = today,
+            localEvents = listOf(event1030),
+            deviceEvents = emptyList(),
+            reminders = listOf(oneOff930),
+            zone = ROME,
+            nowMs = nowMs,
+            includeRoutines = false,
+        )
+        // Both items appear on tomorrow's timeline, but earliestTimedItem targets the 10:30 event (never the 09:30 one-off).
+        assertEquals(2, sched.items.size)
+        val earliest = Schedule.earliestTimedItem(sched)
+        assertNotNull(earliest)
+        assertEquals("Dentist", earliest!!.title)
+        assertEquals(ms("2026-12-07T10:30"), earliest.startAt)
+
+        // If tomorrow ONLY has a one-off reminder and no events, Tomorrow evening wake-alarm check stays quiet.
+        val onlyReminder = Schedule.forDay(
+            date = tomorrow,
+            today = today,
+            localEvents = emptyList(),
+            deviceEvents = emptyList(),
+            reminders = listOf(oneOff930),
+            zone = ROME,
+            nowMs = nowMs,
+            includeRoutines = false,
+        )
+        assertNull(Schedule.earliestTimedItem(onlyReminder))
     }
 }

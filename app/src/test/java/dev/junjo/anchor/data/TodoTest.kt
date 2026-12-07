@@ -162,4 +162,38 @@ class TodoTest {
         val legacy = JSONObject("""{"id":"old","text":"Call Sam","day":"2026-11-22","createdAt":10,"updatedAt":20,"deleted":false}""")
         assertEquals(Todo("old", "Call Sam", "2026-11-22", 10, 20), Todo.fromJson(legacy))
     }
+
+    @Test fun todayVsWheneverPartitioningAndRelaxedStaleness() {
+        val now = 20L * 24 * 60 * 60 * 1000
+        val todayFresh = todo("t1", updatedAt = now - STALE_MS + 100, order = 1000.0)
+        val todayStale = todo("t2", updatedAt = now - STALE_MS, order = 2000.0)
+        val whenever5d = todo("w1", updatedAt = now - 5L * 24 * 60 * 60 * 1000, order = 1000.0).copy(later = true)
+        val whenever14d = todo("w2", updatedAt = now - WHENEVER_STALE_MS, order = 2000.0).copy(later = true)
+        val list = listOf(todayFresh, todayStale, whenever5d, whenever14d)
+
+        assertEquals(listOf("t1", "t2"), list.active().map { it.id })
+        assertEquals(listOf("w1", "w2"), list.whenever().map { it.id })
+        assertEquals(4, list.allOpen().size)
+        // Today goes stale at 3d; Whenever stays fresh at 5d and goes stale at 14d.
+        assertEquals(listOf("t2", "w2"), list.stale(now).map { it.id })
+        assertEquals(whenever5d, Todo.fromJson(JSONObject(whenever5d.toJson().toString())))
+    }
+
+    @Test fun spoilerMaskingInlineAndFullAndJsonRoundTrip() {
+        val full = todo("s1").copy(text = "Call Dr. Rossi", spoiler = true)
+        assertEquals(true, full.isMaskedByDefault)
+        assertEquals(Todo.MASKED_FULL, full.displayText(revealed = false))
+        assertEquals("Call Dr. Rossi", full.displayText(revealed = true))
+        assertEquals(full, Todo.fromJson(JSONObject(full.toJson().toString())))
+
+        val inline = todo("s2").copy(text = "Pharmacy ||pick up script||")
+        assertEquals(true, inline.isMaskedByDefault)
+        assertEquals("Pharmacy ••••", inline.displayText(revealed = false))
+        assertEquals("Pharmacy pick up script", inline.displayText(revealed = true))
+
+        // Whole-item spoiler masks even inline-tagged text without stripping delimiters.
+        val both = inline.copy(spoiler = true)
+        assertEquals(Todo.MASKED_FULL, both.displayText(revealed = false))
+        assertEquals("Pharmacy pick up script", both.displayText(revealed = true))
+    }
 }

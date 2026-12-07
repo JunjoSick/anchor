@@ -196,12 +196,16 @@ fun EditSheet(
     onClose: (text: String, steps: String?) -> Unit,
     initialSteps: String? = null,
     allowSteps: Boolean = false,
+    initialSpoiler: Boolean = false,
+    allowSpoiler: Boolean = false,
+    onSpoilerChange: ((Boolean) -> Unit)? = null,
     extraActions: List<SheetAction> = emptyList(),
 ) {
     var text by rememberSaveable { mutableStateOf(initial) }
     var stepsOn by rememberSaveable { mutableStateOf(!initialSteps.isNullOrBlank()) }
     var steps by rememberSaveable { mutableStateOf(initialSteps.orEmpty()) }
     var pendingStep by rememberSaveable { mutableStateOf("") }
+    var spoiler by rememberSaveable { mutableStateOf(initialSpoiler) }
 
     fun resolvedSteps(): String? {
         if (!allowSteps || !stepsOn) return null
@@ -260,6 +264,36 @@ fun EditSheet(
                         pendingItem = pendingStep,
                         onPendingItemChange = { pendingStep = it },
                         interactiveChecks = true,
+                    )
+                }
+            }
+
+            if (allowSpoiler) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            spoiler = !spoiler
+                            onSpoilerChange?.invoke(spoiler)
+                        }
+                        .padding(top = 8.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Hide (private)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Masks on bubble, widget & lock screen. Or wrap words in ||secret||.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = spoiler,
+                        onCheckedChange = {
+                            spoiler = it
+                            onSpoilerChange?.invoke(it)
+                        },
                     )
                 }
             }

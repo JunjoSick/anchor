@@ -82,6 +82,8 @@ data class PlannedEventAlert(
 /** Verification result from checking Android's `AlarmManager.getNextAlarmClock()` against tomorrow's first event. */
 sealed class WakeAlarmStatus {
     data class SetBefore(val triggerMs: Long) : WakeAlarmStatus()
+    /** An Anchor-owned `setAlarmClock` alarm/timer is sooner, masking Android's single next-alarm slot. */
+    data class MaskedByAnchor(val anchorTriggerMs: Long) : WakeAlarmStatus()
     data class MissingOrLate(val suggestedHour: Int, val suggestedMinute: Int) : WakeAlarmStatus()
 }
 
@@ -335,10 +337,10 @@ object Schedule {
             }
         }
 
-    /** Earliest timed commitment on a day (for Tomorrow evening briefing & wake-alarm check). */
+    /** Earliest timed calendar event on a day (one-off reminders & routines never hijack Tomorrow's wake-alarm target). */
     fun earliestTimedItem(schedule: DaySchedule): ScheduleItem? =
         schedule.items
-            .filter { !it.allDay && it.startAt != null && it.kind != ScheduleKind.ROUTINE }
+            .filter { !it.allDay && it.startAt != null && (it.kind == ScheduleKind.EVENT || it.kind == ScheduleKind.DEVICE_EVENT) }
             .minByOrNull { it.startAt!! }
 
     /** Computes upcoming advance alert instants for a local [CalendarEvent], firing date-level offsets at 10:00 AM. */
@@ -449,6 +451,9 @@ object Schedule {
             creatorPackage == ownPackage ||
                 ownAlarmTimesMs.any { kotlin.math.abs(it - nextAlarmTriggerMs) <= OWN_ALARM_TOLERANCE_MS }
             )
+        if (nextAlarmTriggerMs != null && isOwnAlarm && nextAlarmTriggerMs <= earliestEventStartAt) {
+            return WakeAlarmStatus.MaskedByAnchor(nextAlarmTriggerMs)
+        }
         if (nextAlarmTriggerMs != null && !isOwnAlarm && nextAlarmTriggerMs in windowStart..earliestEventStartAt) {
             return WakeAlarmStatus.SetBefore(nextAlarmTriggerMs)
         }

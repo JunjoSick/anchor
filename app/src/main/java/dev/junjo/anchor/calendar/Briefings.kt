@@ -238,6 +238,7 @@ object Briefings {
         val time = pending.earliest.startAt?.let { clockTime(it) }.orEmpty()
         val alarmHint = when (val w = pending.wakeAlarm) {
             is WakeAlarmStatus.SetBefore -> "Wake alarm detected (~${clockTime(w.triggerMs)})"
+            is WakeAlarmStatus.MaskedByAnchor -> "Check your morning alarm (an Anchor alarm is earlier)"
             is WakeAlarmStatus.MissingOrLate -> "⚠ No morning alarm before $time"
         }
         val notif = NotificationCompat.Builder(ctx, Notifications.CH_TOMORROW)

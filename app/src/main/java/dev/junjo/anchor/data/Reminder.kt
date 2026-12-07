@@ -53,6 +53,10 @@ data class Reminder(
     val steps: String? = null,
     /** On-demand routine template (no clock schedule; started manually with ▶). */
     val onDemand: Boolean = false,
+    /** Optional follow-up visual nudge interval in minutes while open (0 = off; 15 / 30 / 60). */
+    val nudgeMinutes: Int = 0,
+    /** Optional per-day time overrides (minutes since midnight 0..1439) for [days]-scheduled routines. */
+    val dayTimes: Map<DayOfWeek, Int> = emptyMap(),
 ) {
     val repeatsByInterval: Boolean get() = !once && !onDemand && everyMinutes > 0
 
@@ -68,6 +72,19 @@ data class Reminder(
 
     fun isOn(day: DayOfWeek) = days and (1 shl (day.value - 1)) != 0
 
+    /** Effective minutes-since-midnight on [day], falling back to [hour]:[minute]. */
+    fun minutesOn(day: DayOfWeek): Int =
+        dayTimes[day]?.coerceIn(0, DAY_MINUTES - 1) ?: (hour * 60 + minute)
+
+    /** Effective local clock time on [day]. */
+    fun timeOn(day: DayOfWeek): LocalTime =
+        minutesOn(day).let { LocalTime.of(it / 60, it % 60) }
+
+    val hasDayTimeOverrides: Boolean
+        get() = !once && !onDemand && !repeatsByInterval && dayTimes.entries.any { (d, mins) ->
+            isOn(d) && mins != hour * 60 + minute
+        }
+
     val timeText: String
         get() = LocalTime.of(hour, minute).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
 
@@ -76,6 +93,23 @@ data class Reminder(
             onDemand -> "On demand"
             once -> "Once"
             repeatsByInterval -> "${intervalText(everyMinutes)}, from $timeText"
+            hasDayTimeOverrides -> {
+                val baseMins = hour * 60 + minute
+                val grouped = LinkedHashMap<Int, MutableList<DayOfWeek>>()
+                val enabledDays = DayOfWeek.entries.filter { isOn(it) }
+                // Put the base time group first if any enabled day uses it.
+                val baseDays = enabledDays.filter { minutesOn(it) == baseMins }
+                if (baseDays.isNotEmpty()) grouped[baseMins] = baseDays.toMutableList()
+                enabledDays.forEach { d ->
+                    val m = minutesOn(d)
+                    if (m != baseMins) grouped.getOrPut(m) { mutableListOf() }.add(d)
+                }
+                val fmt = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+                grouped.entries.joinToString(" · ") { (mins, group) ->
+                    val t = LocalTime.of(mins / 60, mins % 60).format(fmt)
+                    "${formatDayGroup(group)} $t"
+                }
+            }
             else -> when (days) {
                 ALL_DAYS -> "Every day"
                 WEEKDAYS -> "Weekdays"
@@ -102,6 +136,15 @@ data class Reminder(
         put("once", once)
         if (!steps.isNullOrBlank()) put("steps", steps)
         if (onDemand) put("onDemand", true)
+        if (nudgeMinutes > 0) put("nudgeMinutes", nudgeMinutes)
+        if (dayTimes.isNotEmpty()) {
+            put(
+                "dayTimes",
+                JSONObject().apply {
+                    dayTimes.forEach { (d, mins) -> put(d.value.toString(), mins) }
+                },
+            )
+        }
     }
 
     companion object {
@@ -168,24 +211,76 @@ data class Reminder(
             return start.toInstant().toEpochMilli()
         }
 
-        fun fromJson(o: JSONObject) = Reminder(
-            id = o.getString("id"),
-            text = o.getString("text"),
-            hour = o.getInt("hour"),
-            minute = o.getInt("minute"),
-            days = o.optInt("days", ALL_DAYS),
-            enabled = o.optBoolean("enabled", true),
-            addAsGoal = o.optBoolean("addAsGoal", true),
-            createdAt = o.getLong("createdAt"),
-            updatedAt = o.getLong("updatedAt"),
-            deleted = o.optBoolean("deleted", false),
-            alarm = o.optBoolean("alarm", false),
-            everyMinutes = o.optInt("everyMinutes", 0),
-            startAt = o.optLong("startAt", 0),
-            once = o.optBoolean("once", false),
-            steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
-            onDemand = o.optBoolean("onDemand", false),
-        )
+        fun fromJson(o: JSONObject): Reminder {
+            val rawDayTimes = o.optJSONObject("dayTimes")
+            val parsedDayTimes = if (rawDayTimes != null) {
+                buildMap {
+                    val keys = rawDayTimes.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val dow = k.toIntOrNull()?.takeIf { it in 1..7 }?.let { DayOfWeek.of(it) } ?: continue
+                        val mins = rawDayTimes.optInt(k, -1)
+                        if (mins in 0 until DAY_MINUTES) put(dow, mins)
+                    }
+                }
+            } else emptyMap()
+            return Reminder(
+                id = o.getString("id"),
+                text = o.getString("text"),
+                hour = o.getInt("hour"),
+                minute = o.getInt("minute"),
+                days = o.optInt("days", ALL_DAYS),
+                enabled = o.optBoolean("enabled", true),
+                addAsGoal = o.optBoolean("addAsGoal", true),
+                createdAt = o.getLong("createdAt"),
+                updatedAt = o.getLong("updatedAt"),
+                deleted = o.optBoolean("deleted", false),
+                alarm = o.optBoolean("alarm", false),
+                everyMinutes = o.optInt("everyMinutes", 0),
+                startAt = o.optLong("startAt", 0),
+                once = o.optBoolean("once", false),
+                steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
+                onDemand = o.optBoolean("onDemand", false),
+                nudgeMinutes = o.optInt("nudgeMinutes", 0).coerceAtLeast(0),
+                dayTimes = parsedDayTimes,
+            )
+        }
+
+        /**
+         * Normalizes per-day overrides: drops disabled days and redundant base-time entries, and if
+         * every enabled day shares one override time, promotes that time to the base clock.
+         */
+        fun normalizeDayTimes(
+            baseHour: Int,
+            baseMinute: Int,
+            days: Int,
+            overrides: Map<DayOfWeek, Int>,
+        ): Triple<Int, Int, Map<DayOfWeek, Int>> {
+            val enabled = DayOfWeek.entries.filter { days and (1 shl (it.value - 1)) != 0 }
+            if (enabled.isEmpty() || overrides.isEmpty()) return Triple(baseHour, baseMinute, emptyMap())
+            val baseMins = baseHour * 60 + baseMinute
+            val filtered = overrides.filter { (d, mins) ->
+                (days and (1 shl (d.value - 1)) != 0) && mins in 0 until DAY_MINUTES && mins != baseMins
+            }
+            if (filtered.isEmpty()) return Triple(baseHour, baseMinute, emptyMap())
+            val distinctEffective = enabled.map { filtered[it] ?: baseMins }.distinct()
+            if (distinctEffective.size == 1) {
+                val single = distinctEffective.first()
+                return Triple(single / 60, single % 60, emptyMap())
+            }
+            return Triple(baseHour, baseMinute, filtered)
+        }
+
+        private fun formatDayGroup(days: List<DayOfWeek>): String {
+            var mask = 0
+            days.forEach { mask = mask or (1 shl (it.value - 1)) }
+            return when (mask) {
+                ALL_DAYS -> "Every day"
+                WEEKDAYS -> "Mon–Fri"
+                WEEKEND -> "Sat–Sun"
+                else -> days.joinToString(", ") { SHORT_NAMES[it.value - 1] }
+            }
+        }
 
         const val DAY_MINUTES = 24 * 60
 

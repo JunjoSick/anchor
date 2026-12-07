@@ -165,6 +165,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     val usageAccess = remember(refresh) { UsageTracker.hasPermission(ctx) }
     val antiDriftPref by AppPrefs.antiDriftFlow.collectAsState()
     val antiDriftOn = usageAccess && antiDriftPref
+    val newTodoAtTop by AppPrefs.newTodoAtTopFlow.collectAsState()
     var calendarGranted by remember(refresh) { mutableStateOf(DeviceCalendars.hasPermission(ctx)) }
     var calendarsExpanded by remember { mutableStateOf(false) }
     val hiddenCalendars by AppPrefs.hiddenCalendarsFlow.collectAsState()
@@ -262,7 +263,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Floating bubble",
             about = "A small pill over every app with your top to-do, or the countdown while a timer runs. Tap it for your list; drag it anywhere, or push it off the side to tuck it into the edge. Long-press to 1-tap Anchor.",
             checked = bubble,
-            shape = segmentShape(0, 4),
+            shape = segmentShape(0, 5),
         ) {
             bubble = it
             if (it) FloatingGoals.enable(ctx) else FloatingGoals.disable(ctx)
@@ -272,7 +273,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Nudge tucked bubble",
             about = "Briefly flashes the tucked edge tab red every few minutes while you still have open to-dos.",
             checked = bubbleNudge,
-            shape = segmentShape(1, 4),
+            shape = segmentShape(1, 5),
         ) {
             bubbleNudge = it
             AppPrefs.setBubbleNudge(ctx, it)
@@ -282,7 +283,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Your list in notifications",
             about = "Shows your list on the lock screen and lets you add a to-do from the notification shade.",
             checked = goalsNotification,
-            shape = segmentShape(2, 4),
+            shape = segmentShape(2, 5),
         ) {
             goalsNotification = it
             AppPrefs.setGoalsNotification(ctx, it)
@@ -296,7 +297,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                 else -> "Needs Usage Access (100% local) to capture your current app and stop chain-hop drift. On Android 15+ sideloads, allow restricted settings in App info first if greyed out."
             },
             checked = antiDriftOn,
-            shape = segmentShape(3, 4),
+            shape = segmentShape(3, 5),
         ) { on ->
             if (on) {
                 AppPrefs.setAntiDrift(ctx, true)
@@ -307,6 +308,13 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                 Anchors.onAntiDriftChanged()
             }
         }
+        Spacer(Modifier.height(2.dp))
+        SettingRow(
+            title = "New to-dos at top",
+            about = "On: new Today to-dos land at #1 on the bubble and widget. Off: new ones append at the bottom.",
+            checked = newTodoAtTop,
+            shape = segmentShape(4, 5),
+        ) { AppPrefs.setNewTodoAtTop(ctx, it) }
         Spacer(Modifier.height(16.dp))
         Text(
             "Calendar & briefings",

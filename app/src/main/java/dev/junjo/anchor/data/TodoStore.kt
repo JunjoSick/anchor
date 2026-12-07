@@ -3,7 +3,9 @@ package dev.junjo.anchor.data
 import android.content.Context
 import android.util.AtomicFile
 import android.util.Log
+import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.notify.GoalsNotification
+import dev.junjo.anchor.reminders.Reminders
 import dev.junjo.anchor.widget.Widgets
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -48,21 +50,35 @@ object TodoStore {
 
     data class StepToggleResult(val previousSteps: String?, val completedParent: Boolean)
 
-    private fun topOrder(list: List<Todo>): Double =
-        (list.active().minOfOrNull { it.effectiveOrder() } ?: ORDER_STEP) - ORDER_STEP
+    private fun topOrder(list: List<Todo>, later: Boolean = false): Double {
+        val bucket = if (later) list.whenever() else list.active()
+        return (bucket.minOfOrNull { it.effectiveOrder() } ?: ORDER_STEP) - ORDER_STEP
+    }
 
-    private fun bottomOrder(list: List<Todo>): Double =
-        (list.active().maxOfOrNull { it.effectiveOrder() } ?: 0.0) + ORDER_STEP
+    private fun bottomOrder(list: List<Todo>, later: Boolean = false): Double {
+        val bucket = if (later) list.whenever() else list.active()
+        return (bucket.maxOfOrNull { it.effectiveOrder() } ?: 0.0) + ORDER_STEP
+    }
 
-    /** Adds a to-do. Returns null if the text was blank. Manual adds land at the bottom; [putFirst] lands on top. */
-    fun add(text: String, putFirst: Boolean = false, steps: String? = null): Todo? {
+    /**
+     * Adds a to-do. Returns null if the text was blank.
+     * When [putFirst] is null, follows Settings' `newTodoAtTop` preference for Today items (Whenever appends).
+     */
+    fun add(
+        text: String,
+        putFirst: Boolean? = null,
+        steps: String? = null,
+        later: Boolean = false,
+        spoiler: Boolean = false,
+    ): Todo? {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty()) return null
         val cleanSteps = Checklist.normalizeSteps(steps)
         val now = System.currentTimeMillis()
+        val atTop = putFirst ?: (!later && ::appContext.isInitialized && AppPrefs.newTodoAtTop(appContext))
         var created: Todo? = null
         update { list ->
-            val order = if (putFirst) topOrder(list) else bottomOrder(list)
+            val order = if (atTop) topOrder(list, later) else bottomOrder(list, later)
             val todo = Todo(
                 id = UUID.randomUUID().toString(),
                 text = clean,
@@ -71,6 +87,8 @@ object TodoStore {
                 updatedAt = now,
                 order = order,
                 steps = cleanSteps,
+                later = later,
+                spoiler = spoiler,
             )
             created = todo
             list + todo
@@ -86,11 +104,33 @@ object TodoStore {
         if (clean.isNotEmpty()) edit(id) { it.copy(text = clean, updatedAt = System.currentTimeMillis()) }
     }
 
-    /** Updates a to-do's title and optional checklist sub-steps together. */
-    fun updateContent(id: String, text: String, steps: String?) {
+    /** Updates a to-do's title, optional checklist sub-steps, and optional privacy spoiler flag together. */
+    fun updateContent(id: String, text: String, steps: String?, spoiler: Boolean? = null) {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         val cleanSteps = Checklist.normalizeSteps(steps)
-        edit(id) { it.copy(text = clean.ifEmpty { it.text }, steps = cleanSteps) }
+        edit(id) {
+            it.copy(
+                text = clean.ifEmpty { it.text },
+                steps = cleanSteps,
+                spoiler = spoiler ?: it.spoiler,
+            )
+        }
+    }
+
+    /** Toggles whole-item privacy spoiler masking on [id]. */
+    fun setSpoiler(id: String, spoiler: Boolean) = edit(id) { it.copy(spoiler = spoiler) }
+
+    /** Moves a to-do between Today ([later] = false) and Whenever ([later] = true), keeping clean ordering. */
+    fun setLater(id: String, later: Boolean, putFirst: Boolean = false) {
+        val now = System.currentTimeMillis()
+        update { list ->
+            val atTop = later || putFirst || (::appContext.isInitialized && AppPrefs.newTodoAtTop(appContext))
+            val order = if (atTop) topOrder(list, later) else bottomOrder(list, later)
+            list.map {
+                if (it.id == id) it.copy(later = later, order = order, pinnedAt = null, day = today(), updatedAt = now)
+                else it
+            }
+        }
     }
 
     /**
@@ -127,6 +167,9 @@ object TodoStore {
                 )
             }
         }
+        if (result?.completedParent == true && ::appContext.isInitialized) {
+            Reminders.cancelNudgeForTodo(appContext, id)
+        }
         return result
     }
 
@@ -135,13 +178,25 @@ object TodoStore {
         it.copy(steps = steps, doneAt = if (markActive) null else it.doneAt)
     }
 
-    fun setDone(id: String, done: Boolean) =
+    fun setDone(id: String, done: Boolean) {
         edit(id) { it.copy(doneAt = if (done) it.doneAt ?: System.currentTimeMillis() else null) }
+        if (done && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+    }
 
-    fun toggle(id: String) =
-        edit(id) { it.copy(doneAt = if (it.doneAt == null) System.currentTimeMillis() else null) }
+    fun toggle(id: String) {
+        var nowDone = false
+        edit(id) {
+            val nextDoneAt = if (it.doneAt == null) System.currentTimeMillis() else null
+            nowDone = nextDoneAt != null
+            it.copy(doneAt = nextDoneAt)
+        }
+        if (nowDone && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+    }
 
-    fun delete(id: String) = edit(id) { it.copy(deleted = true) }
+    fun delete(id: String) {
+        edit(id) { it.copy(deleted = true) }
+        if (::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+    }
 
     fun restore(id: String) = edit(id) { it.copy(deleted = false) }
 
@@ -170,15 +225,16 @@ object TodoStore {
         return created
     }
 
-    /** Attaches routine metadata to a reused open to-do (keeping any older [firedAt]) and puts it first. */
+    /** Attaches routine metadata to a reused open to-do (keeping any older [firedAt]) and promotes it to Today #1. */
     fun attachRoutine(id: String, reminderId: String, firedAt: Long, steps: String? = null) {
         val freshSteps = Checklist.resetAll(steps)
         val now = System.currentTimeMillis()
         update { list ->
-            val top = topOrder(list)
+            val top = topOrder(list, later = false)
             list.map {
                 if (it.id == id) {
                     it.copy(
+                        later = false,
                         order = top,
                         pinnedAt = null,
                         reminderId = it.reminderId ?: reminderId,
@@ -191,14 +247,14 @@ object TodoStore {
         }
     }
 
-    /** Stamps a fresh unchecked copy of an on-demand or scheduled routine onto the top of the list. */
+    /** Stamps a fresh unchecked copy of an on-demand or scheduled routine onto the top of Today. */
     fun startRoutine(reminder: Reminder): Todo? =
-        add(reminder.text, putFirst = true, steps = Checklist.resetAll(reminder.steps))
+        add(reminder.text, putFirst = true, steps = Checklist.resetAll(reminder.steps), later = false)
 
-    /** Resets the 3-day staleness timer on a to-do. */
+    /** Resets the staleness timer on a to-do. */
     fun keep(id: String) = edit(id) { it.copy(day = today()) }
 
-    /** Resets the 3-day staleness timer on every currently stale to-do. */
+    /** Resets the staleness timer on every currently stale to-do. */
     fun keepAll(now: Long = System.currentTimeMillis()) {
         val day = today()
         val staleIds = _todos.value.stale(now).map { it.id }.toSet()
@@ -206,12 +262,12 @@ object TodoStore {
         update { list -> list.map { if (it.id in staleIds) it.copy(day = day, updatedAt = now) else it } }
     }
 
-    /** Moves a to-do to the top of the list (and onto the floating pill and notification). */
+    /** Moves a to-do to the top of Today (and onto the floating pill and notification). */
     fun putFirst(id: String) {
         val now = System.currentTimeMillis()
         update { list ->
-            val top = topOrder(list)
-            list.map { if (it.id == id) it.copy(order = top, pinnedAt = null, updatedAt = now) else it }
+            val top = topOrder(list, later = false)
+            list.map { if (it.id == id) it.copy(later = false, order = top, pinnedAt = null, updatedAt = now) else it }
         }
     }
 

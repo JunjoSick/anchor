@@ -35,8 +35,10 @@ import android.widget.FrameLayout
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -118,6 +120,8 @@ import dev.junjo.anchor.data.active
 import dev.junjo.anchor.formatDuration
 import dev.junjo.anchor.notify.GoalsNotification
 import dev.junjo.anchor.notify.Notifications
+import dev.junjo.anchor.reminders.ActiveReminderNudge
+import dev.junjo.anchor.reminders.Reminders
 import dev.junjo.anchor.timer.FocusTimer
 import dev.junjo.anchor.timer.FocusTimer.Status
 import dev.junjo.anchor.trip.StopCard
@@ -131,6 +135,7 @@ import dev.junjo.anchor.trip.flashThreeTimes
 import dev.junjo.anchor.ui.AnchorTheme
 import dev.junjo.anchor.ui.TimerDisc
 import dev.junjo.anchor.ui.segmentShape
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -166,6 +171,9 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private var showTodoOverAnchor by mutableStateOf(false)
     private var dock by mutableStateOf(Dock.NONE)
     private var maxListHeight by mutableStateOf(480.dp)
+    private var revealedIds by mutableStateOf(emptySet<String>())
+    private var bubbleToast by mutableStateOf<BubbleToast?>(null)
+    private var toastClearJob: Job? = null
     private var dragging = false
     private var animator: ValueAnimator? = null
 
@@ -225,6 +233,41 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         observeTrips()
         observeAnchors()
         observeBriefings()
+        observeReminderNudges()
+    }
+
+    /** Watches #4 visual reminder nudges: auto-untucks the pill when an overdue nagging reminder flashes. */
+    private fun observeReminderNudges() {
+        lifecycleScope.launch {
+            var wasNudging = false
+            Reminders.activeNudge.collect { activeNudge ->
+                val nudging = activeNudge != null
+                if (nudging && !wasNudging && dock != Dock.NONE) {
+                    animator?.cancel()
+                    revealPending = false
+                    view?.alpha = 1f
+                    dock = Dock.NONE
+                    params.x = 0
+                    applyNow()
+                }
+                wasNudging = nudging
+            }
+        }
+    }
+
+    private fun showBubbleToast(message: String, undo: (() -> Unit)? = null) {
+        val next = BubbleToast(id = System.nanoTime(), message = message, undo = undo)
+        bubbleToast = next
+        toastClearJob?.cancel()
+        toastClearJob = lifecycleScope.launch {
+            delay(if (undo != null) 4_000L else 2_200L)
+            if (bubbleToast?.id == next.id) bubbleToast = null
+        }
+    }
+
+    private fun dismissBubbleToast() {
+        toastClearJob?.cancel()
+        bubbleToast = null
     }
 
     /** Watches silent Evening Tomorrow state: untucks pill, arms unlock/charger gate, and shows TomorrowStopCard. */
@@ -595,6 +638,12 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private fun syncLifecycleWithScreen() {
         if (view == null || lifecycleRegistry.currentState == Lifecycle.State.DESTROYED) return
         val screenOn = getSystemService(PowerManager::class.java).isInteractive
+        if (!screenOn) {
+            revealedIds = emptySet()
+        } else {
+            Reminders.restoreNudges(this, fireOverdue = true)
+            Reminders.consumePendingNudgeFlash()
+        }
         lifecycleRegistry.currentState = if (screenOn) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
     }
 
@@ -604,7 +653,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
      * every single touch in every other app.
      */
     private fun showList(open: Boolean) {
-        if (!open) showTodoOverAnchor = false
+        if (!open) {
+            showTodoOverAnchor = false
+            revealedIds = emptySet()
+        }
         if (expanded == open) return
         expanded = open
         if (!::params.isInitialized) return
@@ -731,14 +783,30 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                         showTodoOverAnchor = showTodoOverAnchor,
                         dock = dock,
                         maxListHeight = maxListHeight,
+                        revealedIds = revealedIds,
+                        bubbleToast = bubbleToast,
                         onExpand = ::showList,
                         onShowTodoOverAnchor = { showTodoOverAnchor = it },
+                        onToggleReveal = { id ->
+                            revealedIds = if (id in revealedIds) revealedIds - id else revealedIds + id
+                        },
+                        onToast = ::showBubbleToast,
+                        onDismissToast = ::dismissBubbleToast,
                         gestures = BubbleGestures(::dragStart, ::dragMove, ::dragEnd),
                         onUntuck = ::untuck,
                         onTuck = { tuck(if (leftX() + width() / 2 > screenWidth() / 2) Dock.RIGHT else Dock.LEFT) },
+                        onNudgeLater = {
+                            Reminders.acknowledgeNudgeForNow()
+                            showList(false)
+                        },
                         onFocus = { todo ->
                             showList(false)
-                            QuickAddActivity.open(this@FloatingGoalsService, QuickAddActivity.Kind.FOCUS, todo.text, todo.id)
+                            QuickAddActivity.open(
+                                this@FloatingGoalsService,
+                                QuickAddActivity.Kind.FOCUS,
+                                todo.displayText(revealed = false),
+                                todo.id,
+                            )
                         },
                         onAdd = { kind ->
                             showList(false)
@@ -875,7 +943,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val v = view ?: return
         val w = width()
         params.y = clampY(startY + dy.toInt(), height())
-        val blockTuck = Trips.isActive || (Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) || Briefings.isPending
+        val blockTuck = Trips.isActive ||
+            (Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) ||
+            Reminders.activeNudge.value != null ||
+            Briefings.isPending
         if (dock == Dock.NONE) {
             if (blockTuck) {
                 // During an active In&Out trip or AWAY anchor the breadcrumb pill stays on screen.
@@ -915,7 +986,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val sw = screenWidth()
         val left = leftX()
         val centre = left + w / 2
-        val canTuck = !Trips.isActive && !(Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) && !Briefings.isPending
+        val canTuck = !Trips.isActive &&
+            !(Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) &&
+            Reminders.activeNudge.value == null &&
+            !Briefings.isPending
         when {
             canTuck && left < -w * 0.25f -> tuck(Dock.LEFT)
             canTuck && left + w > sw + w * 0.25f -> tuck(Dock.RIGHT)
@@ -1041,17 +1115,30 @@ private class BackBlockingContainer(context: Context) : FrameLayout(context) {
 /** How often the tucked edge tab pulses red when the nudge setting is on (active screen-on time). */
 private const val TUCK_NUDGE_INTERVAL_MS = 3 * 60_000L
 
+/** Short in-bubble confirmation & Undo bar (4s for completions, 2.2s for hide/unhide feedback). */
+private data class BubbleToast(
+    val id: Long,
+    val message: String,
+    val undo: (() -> Unit)? = null,
+)
+
 @Composable
 private fun Bubble(
     expanded: Boolean,
     showTodoOverAnchor: Boolean,
     dock: Dock,
     maxListHeight: Dp,
+    revealedIds: Set<String>,
+    bubbleToast: BubbleToast?,
     onExpand: (Boolean) -> Unit,
     onShowTodoOverAnchor: (Boolean) -> Unit,
+    onToggleReveal: (String) -> Unit,
+    onToast: (String, (() -> Unit)?) -> Unit,
+    onDismissToast: () -> Unit,
     gestures: BubbleGestures,
     onUntuck: () -> Unit,
     onTuck: () -> Unit,
+    onNudgeLater: () -> Unit,
     onFocus: (Todo) -> Unit,
     onAdd: (QuickAddActivity.Kind) -> Unit,
     onQuickAnchor: () -> Unit,
@@ -1070,12 +1157,15 @@ private fun Bubble(
     val anchor by Anchors.state.collectAsState()
     val anchorFlash by Anchors.flashSerial.collectAsState()
     val anchorToast by Anchors.toast.collectAsState()
+    val reminderNudge by Reminders.activeNudge.collectAsState()
+    val nudgeFlash by Reminders.nudgeFlashSerial.collectAsState()
     val tomorrowPending by Briefings.tomorrowPending.collectAsState()
     val nudge by AppPrefs.bubbleNudgeFlow.collectAsState()
     val active = todos.active()
+    val anchorUrgent = anchor.isActive && anchor.phase != AnchorPhase.ON_APP
 
-    // Each piece below keeps its own clock (rememberNow), so a tick redraws only the piece that
-    // shows the time, and each ticks only as often as what it shows can change.
+    // Priority stack: 1. In&Out Trip -> 2. Anchor (AWAY/STOP) -> 3. #4 Reminder Nudge ->
+    // 4. Evening TomorrowPill -> 5. Anchor (passive ON_APP) -> 6. Normal Pill / EdgeTab.
     when {
         trip.isActive -> Box(Modifier.padding(8.dp)) {
             if (expanded) {
@@ -1089,7 +1179,7 @@ private fun Bubble(
                 )
             }
         }
-        anchor.isActive && !showTodoOverAnchor && !(dock != Dock.NONE && anchor.phase == AnchorPhase.ON_APP) -> {
+        anchorUrgent && !showTodoOverAnchor -> {
             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (expanded) {
                     AnchorMenu(
@@ -1110,24 +1200,76 @@ private fun Bubble(
                         touch = Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
                         onReturn = onAnchorReturn,
                     )
-                    anchorToast?.let { toast ->
-                        AnchorToastBar(
-                            toast = toast,
-                            onAddNote = onAnchorNote,
-                            onSwitchTarget = { id, pkg, label -> Anchors.switchAnchorTarget(id, pkg, label) },
-                            onUndo = { id -> Anchors.dropById(id) },
-                            onDismiss = { Anchors.dismissToast() },
-                        )
+                    if (bubbleToast != null) {
+                        BubbleToastBar(bubbleToast, onDismiss = onDismissToast)
+                    } else {
+                        anchorToast?.let { toast ->
+                            AnchorToastBar(
+                                toast = toast,
+                                onAddNote = onAnchorNote,
+                                onSwitchTarget = { id, pkg, label -> Anchors.switchAnchorTarget(id, pkg, label) },
+                                onUndo = { id -> Anchors.dropById(id) },
+                                onDismiss = { Anchors.dismissToast() },
+                            )
+                        }
                     }
                 }
             }
         }
-        tomorrowPending != null && !expanded -> Box(Modifier.padding(8.dp)) {
+        reminderNudge != null && !expanded -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            reminderNudge?.let { currentNudge ->
+                NudgePill(
+                    nudge = currentNudge,
+                    flashSerial = nudgeFlash,
+                    touch = Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
+                )
+            }
+            bubbleToast?.let { BubbleToastBar(it, onDismiss = onDismissToast) }
+        }
+        tomorrowPending != null && !expanded -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             tomorrowPending?.let { current ->
                 TomorrowPill(
                     pending = current,
                     touch = Modifier.bubbleDrag(gestures, onTap = onOpenTomorrow),
                 )
+            }
+            bubbleToast?.let { BubbleToastBar(it, onDismiss = onDismissToast) }
+        }
+        anchor.isActive && !showTodoOverAnchor && reminderNudge == null && dock == Dock.NONE -> {
+            Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (expanded) {
+                    AnchorMenu(
+                        state = anchor,
+                        drag = Modifier.bubbleDrag(gestures),
+                        onReturn = onAnchorReturn,
+                        onDone = { onExpand(false); Anchors.doneTop() },
+                        onAddNote = onAnchorNote,
+                        onMoveToTodo = { onExpand(false); Anchors.moveTopToTodo() },
+                        onAnchorNew = { onAdd(QuickAddActivity.Kind.ANCHOR) },
+                        onShowTodos = { onShowTodoOverAnchor(true) },
+                        onDropAll = { onExpand(false); Anchors.dropAll() },
+                    )
+                } else {
+                    AnchorPill(
+                        state = anchor,
+                        flashSerial = anchorFlash,
+                        touch = Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
+                        onReturn = onAnchorReturn,
+                    )
+                    if (bubbleToast != null) {
+                        BubbleToastBar(bubbleToast, onDismiss = onDismissToast)
+                    } else {
+                        anchorToast?.let { toast ->
+                            AnchorToastBar(
+                                toast = toast,
+                                onAddNote = onAnchorNote,
+                                onSwitchTarget = { id, pkg, label -> Anchors.switchAnchorTarget(id, pkg, label) },
+                                onUndo = { id -> Anchors.dropById(id) },
+                                onDismiss = { Anchors.dismissToast() },
+                            )
+                        }
+                    }
+                }
             }
         }
         dock != Dock.NONE -> EdgeTab(
@@ -1140,14 +1282,116 @@ private fun Bubble(
         )
         // Padding leaves room for the shadow inside the overlay window.
         expanded -> Box(Modifier.padding(8.dp)) {
-            ExpandedList(active, timer, maxListHeight, Modifier.bubbleDrag(gestures), onFocus, onAdd, onQuickAnchor, onOpenApp, onTuck)
+            ExpandedList(
+                active = active,
+                timer = timer,
+                maxHeight = maxListHeight,
+                nudgeActive = reminderNudge != null,
+                revealedIds = revealedIds,
+                bubbleToast = bubbleToast,
+                drag = Modifier.bubbleDrag(gestures),
+                onToggleReveal = onToggleReveal,
+                onToast = onToast,
+                onDismissToast = onDismissToast,
+                onFocus = onFocus,
+                onAdd = onAdd,
+                onQuickAnchor = onQuickAnchor,
+                onOpenApp = onOpenApp,
+                onTuck = if (reminderNudge != null) onNudgeLater else onTuck,
+            )
         }
-        else -> Box(Modifier.padding(8.dp)) {
+        else -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Pill(
                 active,
                 timer,
                 Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
             )
+            bubbleToast?.let { BubbleToastBar(it, onDismiss = onDismissToast) }
+        }
+    }
+}
+
+/** Untuckable warm flashing pill shown when an opted-in reminder (#4) hasn't been ticked Done yet. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun NudgePill(
+    nudge: ActiveReminderNudge,
+    flashSerial: Int,
+    touch: Modifier,
+) {
+    val pulse = remember { Animatable(0f) }
+    LaunchedEffect(flashSerial) {
+        if (flashSerial > 0) pulse.flashThreeTimes()
+    }
+    val baseBg = MaterialTheme.colorScheme.tertiaryContainer
+    val baseFg = MaterialTheme.colorScheme.onTertiaryContainer
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = lerp(baseBg, MaterialTheme.colorScheme.error, pulse.value),
+        contentColor = lerp(baseFg, MaterialTheme.colorScheme.onError, pulse.value),
+        shadowElevation = 6.dp,
+        modifier = touch,
+    ) {
+        Row(
+            Modifier.padding(start = 10.dp, end = 14.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(painterResource(R.drawable.ic_bell_ring), contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                nudge.label,
+                style = MaterialTheme.typography.titleSmallEmphasized,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 200.dp),
+            )
+        }
+    }
+}
+
+/** Compact in-overlay confirmation bar with 1-tap Undo (never prints secret spoiler titles). */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun BubbleToastBar(
+    toast: BubbleToast,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.inverseSurface,
+        contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+        shadowElevation = 4.dp,
+        modifier = modifier,
+    ) {
+        Row(
+            Modifier.padding(start = 12.dp, end = if (toast.undo != null) 4.dp else 12.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                toast.message,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            toast.undo?.let { undo ->
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = {
+                        undo()
+                        onDismiss()
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Text(
+                        "Undo",
+                        color = MaterialTheme.colorScheme.inversePrimary,
+                        style = MaterialTheme.typography.labelLarge,
+                    )
+                }
+            }
         }
     }
 }
@@ -1243,7 +1487,7 @@ private fun Pill(active: List<Todo>, timer: FocusTimer.State, touch: Modifier) {
                         },
                         style = MaterialTheme.typography.titleSmallEmphasized,
                     )
-                    val label = timer.label ?: top?.text
+                    val label = timer.label ?: top?.displayText(revealed = false)
                     if (label != null) {
                         Text(
                             "  ·  $label",
@@ -1261,9 +1505,9 @@ private fun Pill(active: List<Todo>, timer: FocusTimer.State, touch: Modifier) {
                     )
                     Spacer(Modifier.width(10.dp))
                     val prefix = if (top.reminderId != null) "🔁 " else ""
-                    val progress = top.stepsProgress?.let { " · $it" }.orEmpty()
+                    val progress = if (top.isMaskedByDefault) "" else top.stepsProgress?.let { " · $it" }.orEmpty()
                     Text(
-                        "$prefix${top.text}$progress",
+                        "$prefix${top.displayText(revealed = false)}$progress",
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -1287,13 +1531,19 @@ private fun Pill(active: List<Todo>, timer: FocusTimer.State, touch: Modifier) {
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun ExpandedList(
     active: List<Todo>,
     timer: FocusTimer.State,
     maxHeight: Dp,
+    nudgeActive: Boolean,
+    revealedIds: Set<String>,
+    bubbleToast: BubbleToast?,
     drag: Modifier,
+    onToggleReveal: (String) -> Unit,
+    onToast: (String, (() -> Unit)?) -> Unit,
+    onDismissToast: () -> Unit,
     onFocus: (Todo) -> Unit,
     onAdd: (QuickAddActivity.Kind) -> Unit,
     onQuickAnchor: () -> Unit,
@@ -1332,7 +1582,7 @@ private fun ExpandedList(
                     onClick = onTuck,
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     shapes = ButtonDefaults.shapes(),
-                ) { Text("Tuck") }
+                ) { Text(if (nudgeActive) "Later" else "Tuck") }
             }
 
             // Middle content scrolls when the viewport is short (e.g. landscape), keeping the
@@ -1415,7 +1665,10 @@ private fun ExpandedList(
             var expandedIds by remember { mutableStateOf(emptySet<String>()) }
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 active.forEachIndexed { i, todo ->
-                    val isExpanded = todo.id in expandedIds
+                    val isRevealed = todo.id in revealedIds
+                    val isMasked = todo.isMaskedByDefault && !isRevealed
+                    // Clean 2-state tap for spoilers: 1st tap reveals + expands, 2nd tap re-hides + collapses.
+                    val isExpanded = if (todo.isMaskedByDefault) isRevealed else todo.id in expandedIds
                     val items = remember(todo.steps) { todo.checklistItems }
                     val progress = remember(todo.steps) { todo.stepsProgress }
                     Surface(
@@ -1428,7 +1681,7 @@ private fun ExpandedList(
                                 Modifier.fillMaxWidth().padding(start = 2.dp, end = 2.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                // Only tapping the circle completes the to-do; tapping text expands long items & checklists.
+                                // Only tapping the circle completes the to-do (with 4s Undo bar).
                                 Box(
                                     Modifier
                                         .size(44.dp)
@@ -1436,6 +1689,7 @@ private fun ExpandedList(
                                         .clickable {
                                             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
                                             TodoStore.setDone(todo.id, true)
+                                            onToast("Done ✓") { TodoStore.setDone(todo.id, false) }
                                         },
                                     contentAlignment = Alignment.Center,
                                 ) {
@@ -1446,22 +1700,39 @@ private fun ExpandedList(
                                         modifier = Modifier.size(21.dp),
                                     )
                                 }
+                                // Tap text: peek/re-hide (if private) or expand/collapse. Long-press text: toggle Hide/Spoiler.
                                 Column(
                                     Modifier
                                         .weight(1f)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            expandedIds = if (isExpanded) expandedIds - todo.id else expandedIds + todo.id
-                                        }
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (todo.isMaskedByDefault) {
+                                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                                    onToggleReveal(todo.id)
+                                                } else {
+                                                    expandedIds = if (isExpanded) expandedIds - todo.id else expandedIds + todo.id
+                                                }
+                                            },
+                                            onLongClick = {
+                                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                                val prev = todo.spoiler
+                                                val next = !prev
+                                                TodoStore.setSpoiler(todo.id, next)
+                                                if (next && isRevealed) onToggleReveal(todo.id)
+                                                onToast(if (next) "Hidden" else "Visible") { TodoStore.setSpoiler(todo.id, prev) }
+                                            },
+                                        )
                                         .padding(horizontal = 2.dp, vertical = 8.dp),
                                 ) {
                                     Text(
-                                        todo.text,
+                                        todo.displayText(revealed = !isMasked),
                                         style = MaterialTheme.typography.bodyMedium,
+                                        color = if (isMasked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                                         maxLines = if (isExpanded) Int.MAX_VALUE else 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (progress != null) {
+                                    if (!isMasked && progress != null) {
                                         Text(
                                             "$progress done",
                                             style = MaterialTheme.typography.bodySmall,
@@ -1482,7 +1753,7 @@ private fun ExpandedList(
                                     )
                                 }
                             }
-                            if (isExpanded && items.isNotEmpty()) {
+                            if (!isMasked && isExpanded && items.isNotEmpty()) {
                                 Column(Modifier.fillMaxWidth().padding(start = 34.dp, end = 8.dp, bottom = 6.dp)) {
                                     items.forEachIndexed { idx, step ->
                                         Row(
@@ -1494,6 +1765,9 @@ private fun ExpandedList(
                                                     val res = TodoStore.toggleStep(todo.id, idx)
                                                     if (res?.completedParent == true) {
                                                         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                                        onToast("Done ✓") {
+                                                            TodoStore.restoreSteps(todo.id, res.previousSteps, markActive = true)
+                                                        }
                                                     }
                                                 }
                                                 .padding(horizontal = 6.dp, vertical = 5.dp),
@@ -1520,6 +1794,11 @@ private fun ExpandedList(
                     }
                 }
             }
+            }
+
+            bubbleToast?.let { toast ->
+                Spacer(Modifier.height(6.dp))
+                BubbleToastBar(toast, onDismiss = onDismissToast, modifier = Modifier.fillMaxWidth())
             }
 
             Spacer(Modifier.height(6.dp))

@@ -123,9 +123,11 @@ import dev.junjo.anchor.data.sinceLabel
 import dev.junjo.anchor.data.stale
 import dev.junjo.anchor.data.today
 import dev.junjo.anchor.data.visible
+import dev.junjo.anchor.data.whenever
 import dev.junjo.anchor.notify.GoalsNotification
 import dev.junjo.anchor.notify.Notifications
 import dev.junjo.anchor.overlay.FloatingGoals
+import dev.junjo.anchor.reminders.Reminders
 import dev.junjo.anchor.timer.FocusTimer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -166,7 +168,10 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     var editingEventId by rememberSaveable { mutableStateOf<String?>(null) }
     var externalAlertTarget by remember { mutableStateOf<DeviceEvent?>(null) }
     var showDone by rememberSaveable { mutableStateOf(false) }
+    var showWhenever by rememberSaveable { mutableStateOf(false) }
     var todayAckSerial by rememberSaveable { mutableIntStateOf(0) }
+    // Ephemeral in-memory spoiler peek set (0 disk IO, auto-clears on app-leave / screen-off).
+    var revealedIds by remember { mutableStateOf(emptySet<String>()) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
 
@@ -178,6 +183,10 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
         GoalsNotification.update(ctx)
         FloatingGoals.sync(ctx)
         CalendarChangeJobService.sync(ctx)
+        Reminders.restoreNudges(ctx, fireOverdue = true)
+    }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+        revealedIds = emptySet()
     }
     val zone = remember { ZoneId.systemDefault() }
     val today = remember(resumes) { today() }
@@ -225,9 +234,11 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
 
     // Derived lists are rebuilt only when the data behind them changes, not on every redraw.
     val active = remember(todos) { todos.active() }
-    val stale = remember(active, resumes) { active.stale() }
+    val allWhenever = remember(todos) { todos.whenever() }
+    val stale = remember(todos, resumes) { todos.stale() }
     val staleIds = remember(stale) { stale.map { it.id }.toSet() }
     val current = remember(active, staleIds) { active.filterNot { it.id in staleIds } }
+    val currentWhenever = remember(allWhenever, staleIds) { allWhenever.filterNot { it.id in staleIds } }
     val nowMs = remember(resumes, allEvents, allReminders, deviceEvents) { System.currentTimeMillis() }
     val todaySchedule = remember(todayDate, allEvents, deviceEvents, allReminders, nowMs) {
         Schedule.forDay(
@@ -678,6 +689,10 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                         stale,
                         modifier = Modifier.animateItem().padding(bottom = 16.dp),
                         onKeep = { TodoStore.keep(it.id) },
+                        onLater = {
+                            TodoStore.setLater(it.id, true)
+                            offerUndo("Moved to Whenever") { TodoStore.setLater(it.id, false) }
+                        },
                         onDrop = { remove(it) },
                         onKeepAll = { TodoStore.keepAll() },
                     )
@@ -709,12 +724,13 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
-            if (displayedCurrent.isEmpty() && stale.isEmpty() && remainingToday.isEmpty() && horizon.isEmpty() && notes.isEmpty()) {
+            if (displayedCurrent.isEmpty() && currentWhenever.isEmpty() && stale.isEmpty() && remainingToday.isEmpty() && horizon.isEmpty() && notes.isEmpty()) {
                 item(key = "empty") { EmptyState(Modifier.animateItem()) }
             }
 
             itemsIndexed(displayedCurrent, key = { _, t -> t.id }) { i, todo ->
                 val isDragging = todo.id == draggedId
+                val isRevealed = todo.id in revealedIds
                 val rowModifier = if (isDragging) {
                     Modifier
                         .zIndex(1f)
@@ -728,12 +744,17 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
                 TodoRow(
                     todo = todo,
+                    revealed = isRevealed,
                     refresh = resumes,
                     shape = segmentShape(i, displayedCurrent.size),
                     elevated = isDragging,
                     modifier = rowModifier,
                     onDone = { complete(todo) },
-                    onFocus = { QuickAddActivity.open(ctx, QuickAddActivity.Kind.FOCUS, todo.text, todo.id) },
+                    onFocus = { QuickAddActivity.open(ctx, QuickAddActivity.Kind.FOCUS, todo.displayText(revealed = false), todo.id) },
+                    onPeekToggle = {
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        revealedIds = if (isRevealed) revealedIds - todo.id else revealedIds + todo.id
+                    },
                     onEdit = { editingTodoId = todo.id },
                     onToggleStep = { stepIdx ->
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -751,10 +772,61 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
             if (active.size > SOFT_LIMIT) {
                 item(key = "limit") {
                     Text(
-                        "That's ${active.size} things to keep in mind. Which 3 matter most? The rest can go.",
+                        "That's ${active.size} things for today. Which 3 matter most? Move the rest to Whenever or drop them.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.animateItem().padding(horizontal = 8.dp, vertical = 12.dp),
+                    )
+                }
+            }
+
+            // Quiet "Whenever" tier right below Today (excluded from Bubble, Widget, Lock screen).
+            // Surfaces top 2 picks automatically when Today is clear or today has a >= 60m open gap.
+            if (currentWhenever.isNotEmpty()) {
+                val hasBigGap = todaySchedule.gaps.any { it.durationMinutes >= 60 }
+                val autoSuggest = !showWhenever && (displayedCurrent.isEmpty() || hasBigGap)
+                item(key = "whenever-header") {
+                    SectionHeader(
+                        "Whenever · ${currentWhenever.size}",
+                        Modifier.animateItem(),
+                        expanded = showWhenever,
+                        onClick = { showWhenever = !showWhenever },
+                    )
+                }
+                val visibleWhenever = when {
+                    showWhenever -> currentWhenever
+                    autoSuggest -> currentWhenever.take(2)
+                    else -> emptyList()
+                }
+                if (autoSuggest) {
+                    item(key = "whenever-hint") {
+                        Text(
+                            if (displayedCurrent.isEmpty()) "All clear for today — promote one if you have energy"
+                            else "Open gap today — quick picks from Whenever",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.animateItem().padding(start = 10.dp, end = 10.dp, bottom = 6.dp),
+                        )
+                    }
+                }
+                itemsIndexed(visibleWhenever, key = { _, t -> "when-${t.id}" }) { i, todo ->
+                    val isRevealed = todo.id in revealedIds
+                    WheneverRow(
+                        todo = todo,
+                        revealed = isRevealed,
+                        shape = segmentShape(i, visibleWhenever.size),
+                        modifier = Modifier.animateItem(),
+                        onDone = { complete(todo) },
+                        onPromote = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            TodoStore.setLater(todo.id, false)
+                            offerUndo("Moved to Today") { TodoStore.setLater(todo.id, true) }
+                        },
+                        onPeekToggle = {
+                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            revealedIds = if (isRevealed) revealedIds - todo.id else revealedIds + todo.id
+                        },
+                        onEdit = { editingTodoId = todo.id },
                     )
                 }
             }
@@ -861,7 +933,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
 
     val editingTodo = editingTodoId?.let { id -> todos.firstOrNull { it.id == id && it.isActive } }
     editingTodo?.let { todo ->
-        val canPutFirst = active.size > 1 && active.firstOrNull()?.id != todo.id
+        val canPutFirst = !todo.later && active.size > 1 && active.firstOrNull()?.id != todo.id
         fun saveIfChanged(text: String, steps: String?) {
             if (text.trim() != todo.text || steps != todo.steps) TodoStore.updateContent(todo.id, text, steps)
         }
@@ -876,10 +948,20 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 )
             }
             add(
+                SheetAction(if (todo.later) "Move to Today" else "Move to Whenever") { text, steps ->
+                    saveIfChanged(text, steps)
+                    TodoStore.setLater(todo.id, !todo.later)
+                    editingTodoId = null
+                    offerUndo(if (todo.later) "Moved to Today" else "Moved to Whenever") {
+                        TodoStore.setLater(todo.id, todo.later)
+                    }
+                },
+            )
+            add(
                 SheetAction("In&Out") { text, steps ->
                     saveIfChanged(text, steps)
                     editingTodoId = null
-                    QuickAddActivity.open(ctx, QuickAddActivity.Kind.TRIP, text.trim())
+                    QuickAddActivity.open(ctx, QuickAddActivity.Kind.TRIP, todo.displayText(revealed = false))
                 },
             )
             add(
@@ -899,6 +981,9 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 otherLabel = "Remind me…",
                 initialSteps = todo.steps,
                 allowSteps = true,
+                initialSpoiler = todo.spoiler,
+                allowSpoiler = true,
+                onSpoilerChange = { TodoStore.setSpoiler(todo.id, it) },
                 onOther = { text, steps ->
                     saveIfChanged(text, steps)
                     editingTodoId = null
@@ -1069,20 +1154,23 @@ private fun EmptyState(modifier: Modifier = Modifier) {
     }
 }
 
-/** Tap ○ to tick off, tap text to edit, long-press and drag to sort, ▶ to focus. Always expanded on Home. */
+/** Tap ○ to tick off, tap text to peek (if private) or edit, long-press and drag to sort, ▶ to focus. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun TodoRow(
     todo: Todo,
+    revealed: Boolean,
     refresh: Int,
     shape: androidx.compose.ui.graphics.Shape,
     elevated: Boolean,
     modifier: Modifier,
     onDone: () -> Unit,
     onFocus: () -> Unit,
+    onPeekToggle: () -> Unit,
     onEdit: () -> Unit,
     onToggleStep: (Int) -> Unit,
 ) {
+    val masked = todo.isMaskedByDefault && !revealed
     val routineLabel = remember(todo.reminderId, todo.firedAt, refresh) {
         if (todo.reminderId != null && todo.firedAt != null) sinceLabel(todo.firedAt) else null
     }
@@ -1117,25 +1205,42 @@ private fun TodoRow(
                     Modifier
                         .weight(1f)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable(onClick = onEdit)
+                        .clickable { if (masked) onPeekToggle() else onEdit() }
                         .padding(
                             start = 4.dp,
                             end = 6.dp,
-                            top = if (routineLabel != null || items.isNotEmpty()) 12.dp else 16.dp,
-                            bottom = if (items.isNotEmpty()) 6.dp else if (routineLabel != null) 12.dp else 16.dp,
+                            top = if (routineLabel != null || (!masked && items.isNotEmpty())) 12.dp else 16.dp,
+                            bottom = if (!masked && items.isNotEmpty()) 6.dp else if (routineLabel != null) 12.dp else 16.dp,
                         ),
                 ) {
-                    Text(todo.text, style = MaterialTheme.typography.bodyLarge)
-                    if (routineLabel != null || progress != null) {
+                    Text(
+                        todo.displayText(revealed = !masked),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = if (masked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (routineLabel != null || (!masked && progress != null) || masked) {
                         val overdue = routineLabel?.startsWith("since ") == true
                         val meta = listOfNotNull(
                             routineLabel?.let { "🔁 $it" },
-                            progress?.let { "$it done" },
+                            if (!masked) progress?.let { "$it done" } else null,
+                            if (masked) "Tap to reveal" else null,
                         ).joinToString(" · ")
-                        Text(
-                            meta,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (overdue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (meta.isNotEmpty()) {
+                            Text(
+                                meta,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (overdue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+                if (todo.isMaskedByDefault && revealed) {
+                    IconButton(onClick = onPeekToggle, shapes = IconButtonDefaults.shapes()) {
+                        Icon(
+                            painterResource(R.drawable.ic_visibility_off),
+                            contentDescription = "Hide again",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
@@ -1143,7 +1248,7 @@ private fun TodoRow(
                     Icon(painterResource(R.drawable.ic_play), "Focus on this", tint = MaterialTheme.colorScheme.primary)
                 }
             }
-            if (items.isNotEmpty()) {
+            if (!masked && items.isNotEmpty()) {
                 Column(Modifier.fillMaxWidth().padding(start = 46.dp, end = 14.dp, bottom = 10.dp)) {
                     items.forEachIndexed { idx, step ->
                         Row(
@@ -1170,6 +1275,89 @@ private fun TodoRow(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+/** Quieter row for "Whenever" ("appena hai tempo e modo") items with 1-tap ↑ promote to Today. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun WheneverRow(
+    todo: Todo,
+    revealed: Boolean,
+    shape: androidx.compose.ui.graphics.Shape,
+    modifier: Modifier,
+    onDone: () -> Unit,
+    onPromote: () -> Unit,
+    onPeekToggle: () -> Unit,
+    onEdit: () -> Unit,
+) {
+    val masked = todo.isMaskedByDefault && !revealed
+    val progress = remember(todo.steps) { todo.stepsProgress }
+    Surface(
+        shape = shape,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 6.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDone),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    painterResource(R.drawable.ic_circle),
+                    contentDescription = "Mark done",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp),
+                )
+            }
+            Column(
+                Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { if (masked) onPeekToggle() else onEdit() }
+                    .padding(horizontal = 4.dp, vertical = 12.dp),
+            ) {
+                Text(
+                    todo.displayText(revealed = !masked),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (masked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val sub = when {
+                    masked -> "Tap to reveal"
+                    progress != null -> "$progress steps"
+                    else -> null
+                }
+                if (sub != null) {
+                    Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            if (todo.isMaskedByDefault && revealed) {
+                IconButton(onClick = onPeekToggle, shapes = IconButtonDefaults.shapes()) {
+                    Icon(
+                        painterResource(R.drawable.ic_visibility_off),
+                        contentDescription = "Hide again",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            IconButton(onClick = onPromote, shapes = IconButtonDefaults.shapes()) {
+                Icon(
+                    painterResource(R.drawable.ic_arrow_upward),
+                    contentDescription = "Move to Today",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
     }
@@ -1279,7 +1467,7 @@ private fun SortTodoRow(
                         ),
                 ) {
                     Text(
-                        todo.text,
+                        todo.displayText(revealed = false),
                         style = MaterialTheme.typography.bodyLarge,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
@@ -1534,7 +1722,7 @@ private fun DoneRow(todo: Todo, shape: androidx.compose.ui.graphics.Shape, modif
             }
             Spacer(Modifier.width(14.dp))
             Text(
-                todo.text,
+                todo.displayText(revealed = false),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textDecoration = TextDecoration.LineThrough,
@@ -1610,13 +1798,14 @@ private fun AnchorHomeCard(
     }
 }
 
-/** Untouched to-dos (3+ days) asking for a keep-or-drop decision. */
+/** Untouched to-dos (3+ days for Today, 14+ days for Whenever) asking for a keep, demote, or drop decision. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun StillOnCard(
     todos: List<Todo>,
     modifier: Modifier,
     onKeep: (Todo) -> Unit,
+    onLater: (Todo) -> Unit,
     onDrop: (Todo) -> Unit,
     onKeepAll: () -> Unit,
 ) {
@@ -1624,15 +1813,30 @@ private fun StillOnCard(
         Column(Modifier.padding(20.dp)) {
             Text("Still on?", style = MaterialTheme.typography.titleLargeEmphasized)
             Text(
-                "Keep what still matters. Dropping one is a decision, not a failure.",
+                "Keep what still matters. Moving to Whenever or dropping is a decision, not a failure.",
                 style = MaterialTheme.typography.bodyMedium,
             )
             Spacer(Modifier.height(8.dp))
             todos.forEach { todo ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(todo.text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { onDrop(todo) }, shapes = ButtonDefaults.shapes()) { Text("Drop") }
-                    TextButton(onClick = { onKeep(todo) }, shapes = ButtonDefaults.shapes()) { Text("Keep") }
+                    Text(
+                        todo.displayText(revealed = false),
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { onDrop(todo) }, contentPadding = PaddingValues(horizontal = 8.dp), shapes = ButtonDefaults.shapes()) {
+                        Text("Drop")
+                    }
+                    if (!todo.later) {
+                        TextButton(onClick = { onLater(todo) }, contentPadding = PaddingValues(horizontal = 8.dp), shapes = ButtonDefaults.shapes()) {
+                            Text("Later")
+                        }
+                    }
+                    TextButton(onClick = { onKeep(todo) }, contentPadding = PaddingValues(horizontal = 8.dp), shapes = ButtonDefaults.shapes()) {
+                        Text("Keep")
+                    }
                 }
             }
             if (todos.size > 1) {
@@ -1684,7 +1888,7 @@ private fun HideAndRemindSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(horizontal = 24.dp).navigationBarsPadding().padding(bottom = 16.dp)) {
             Text(
-                todo.text,
+                todo.displayText(revealed = false),
                 style = MaterialTheme.typography.titleLargeEmphasized,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,

@@ -49,11 +49,11 @@ object GoalsNotification {
                 .setContentText("Tap “Add” to put something down")
         } else {
             builder.setContentTitle(if (active.size == 1) "1 to-do" else "${active.size} to-dos")
-                .setContentText(active.joinToString("  ·  ") { it.text })
+                .setContentText(active.joinToString("  ·  ") { it.displayText(revealed = false) })
             val style = NotificationCompat.InboxStyle()
             active.take(MAX_LINES).forEach { todo ->
-                val progress = todo.stepsProgress?.let { " ($it)" }.orEmpty()
-                style.addLine("○  ${todo.text}$progress")
+                val progress = if (todo.isMaskedByDefault) "" else todo.stepsProgress?.let { " ($it)" }.orEmpty()
+                style.addLine("○  ${todo.displayText(revealed = false)}$progress")
             }
             if (active.size > MAX_LINES) style.setSummaryText("+${active.size - MAX_LINES} more")
             builder.setStyle(style)
@@ -81,7 +81,8 @@ object GoalsNotification {
                 Intent(ctx, GoalActionReceiver::class.java).setAction(ACTION_DONE).putExtra(EXTRA_ID, first.id),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
-            val name = if (first.text.length > 22) first.text.take(21) + "…" else first.text
+            val safe = first.displayText(revealed = false)
+            val name = if (safe.length > 22) safe.take(21) + "…" else safe
             builder.addAction(R.drawable.ic_check_circle, "Done: $name", done)
         }
 

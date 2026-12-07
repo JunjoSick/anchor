@@ -22,8 +22,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -217,7 +219,7 @@ class QuickAddActivity : ComponentActivity() {
     /** Quick Settings tile 1-tap Anchor: collapses the shade, captures immediately, and closes in 1 frame. */
     private fun handleQuickAnchor(intent: Intent?): Boolean {
         if (intent?.action != ACTION_ANCHOR_QUICK) return false
-        if (FloatingGoals.canDraw(this) && UsageTracker.hasPermission(this) && Anchors.quickAnchor(this)) {
+        if (FloatingGoals.canDraw(this) && UsageTracker.isEnabled(this) && Anchors.quickAnchor(this)) {
             finish()
             return true
         }
@@ -299,6 +301,19 @@ private enum class CaptureTab(val label: String, val icon: Int) {
     REMIND("Remind", R.drawable.ic_bell),
     NOTE("Note", R.drawable.ic_note),
     FOCUS("Focus", R.drawable.ic_play),
+}
+
+private enum class TodoPlacement(val label: String) {
+    TODAY_BOTTOM("Today ↓"),
+    TODAY_TOP("Today ↑"),
+    WHENEVER("Whenever"),
+    ;
+
+    fun next(): TodoPlacement = when (this) {
+        TODAY_BOTTOM -> TODAY_TOP
+        TODAY_TOP -> WHENEVER
+        WHENEVER -> TODAY_BOTTOM
+    }
 }
 
 /** "Remind me in" quick picks, in minutes. */
@@ -448,7 +463,7 @@ private fun ModeSwitcher(active: CaptureTab, onSelect: (CaptureTab) -> Unit) {
  * - Bottom: consistent right-aligned primary CTA (saves & closes), with rapid-capture / mode
  *   controls cleanly on the left.
  */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun CaptureSheetContent(
     initialTab: CaptureTab,
@@ -463,9 +478,13 @@ private fun CaptureSheetContent(
     var text by rememberSaveable { mutableStateOf(initialText) }
     var added by rememberSaveable { mutableIntStateOf(0) }
 
-    // To-do checklist & on-demand routines state
+    // To-do checklist, placement (Today ↓ / Today ↑ / Whenever), privacy spoiler, & on-demand routines
     var todoChecklist by rememberSaveable { mutableStateOf(false) }
     var todoSteps by rememberSaveable { mutableStateOf("") }
+    var todoSpoiler by rememberSaveable { mutableStateOf(false) }
+    var placement by rememberSaveable {
+        mutableStateOf(if (AppPrefs.newTodoAtTop(ctx)) TodoPlacement.TODAY_TOP else TodoPlacement.TODAY_BOTTOM)
+    }
     val allReminders by ReminderStore.reminders.collectAsState()
     val onDemandRoutines = remember(allReminders) { ReminderStore.onDemandRoutines(allReminders) }
 
@@ -522,16 +541,19 @@ private fun CaptureSheetContent(
         if (atHour >= 0) Reminder.nextOccurrence(atHour, atMinute, Instant.ofEpochMilli(base).atZone(ZoneId.systemDefault()))
         else base + inMinutes * 60_000L
 
-    fun saveTodo(closeAfter: Boolean) {
+    fun saveTodo(closeAfter: Boolean, forceTop: Boolean = false) {
         if (text.isBlank()) return
         val steps = if (todoChecklist) Checklist.toChecklist(todoSteps) else null
-        TodoStore.add(text, steps = steps)
-        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        val later = !forceTop && placement == TodoPlacement.WHENEVER
+        val putFirst = forceTop || placement == TodoPlacement.TODAY_TOP
+        TodoStore.add(text, putFirst = putFirst, steps = steps, later = later, spoiler = todoSpoiler)
+        view.performHapticFeedback(if (forceTop) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.CONFIRM)
         if (closeAfter) {
             onClose()
         } else {
             text = ""
             todoSteps = ""
+            todoSpoiler = false
             added++
         }
     }
@@ -681,13 +703,13 @@ private fun CaptureSheetContent(
     }
 
     // 3. Mode-specific options gliding smoothly under the input
-    val showTodoExtras = tab == CaptureTab.TODO && (todoChecklist || (text.isBlank() && onDemandRoutines.isNotEmpty()))
+    val showTodoExtras = tab == CaptureTab.TODO
     AnimatedVisibility(
         visible = showTodoExtras || tab == CaptureTab.REMIND || tab == CaptureTab.FOCUS,
         enter = fadeIn(spring(stiffness = Spring.StiffnessMediumLow)) + expandVertically(spring(stiffness = Spring.StiffnessMediumLow)),
         exit = fadeOut(spring(stiffness = Spring.StiffnessHigh)) + shrinkVertically(spring(stiffness = Spring.StiffnessMedium)),
     ) {
-        Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
             AnimatedContent(
                 targetState = tab,
                 transitionSpec = { fadeIn(spring(stiffness = Spring.StiffnessMedium)) togetherWith fadeOut(spring(stiffness = Spring.StiffnessHigh)) },
@@ -695,48 +717,123 @@ private fun CaptureSheetContent(
             ) { shownTab ->
                 when (shownTab) {
                     CaptureTab.TODO -> {
-                        if (todoChecklist) {
-                            TextField(
-                                value = todoSteps,
-                                onValueChange = { todoSteps = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                placeholder = { Text("Steps, one per line…") },
-                                singleLine = false,
-                                minLines = 2,
-                                maxLines = 6,
-                                shape = RoundedCornerShape(24.dp),
-                                colors = fieldColors,
-                                keyboardOptions = KeyboardOptions(
-                                    capitalization = KeyboardCapitalization.Sentences,
-                                    imeAction = ImeAction.Default,
-                                ),
-                            )
-                        } else if (text.isBlank() && onDemandRoutines.isNotEmpty()) {
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                onDemandRoutines.forEach { routine ->
-                                    AssistChip(
-                                        onClick = {
-                                            TodoStore.startRoutine(routine)
-                                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                                            onClose()
+                                val placeActive = placement != TodoPlacement.TODAY_BOTTOM
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (placeActive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = if (placeActive) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .heightIn(min = 38.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable {
+                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                            placement = placement.next()
                                         },
-                                        leadingIcon = {
-                                            Icon(
-                                                painterResource(R.drawable.ic_play),
-                                                contentDescription = null,
-                                                modifier = Modifier.size(16.dp),
-                                            )
+                                ) {
+                                    Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+                                        Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (todoChecklist) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = if (todoChecklist) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .heightIn(min = 38.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .semantics { role = Role.Checkbox; selected = todoChecklist }
+                                        .clickable {
+                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                            todoChecklist = !todoChecklist
                                         },
-                                        label = { Text(routine.text, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                                    )
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            painterResource(if (todoChecklist) R.drawable.ic_check_circle else R.drawable.ic_circle),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("Checklist", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = if (todoSpoiler) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = if (todoSpoiler) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .heightIn(min = 38.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .semantics { role = Role.Checkbox; selected = todoSpoiler }
+                                        .clickable {
+                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                            todoSpoiler = !todoSpoiler
+                                        },
+                                ) {
+                                    Row(
+                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            painterResource(R.drawable.ic_visibility_off),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("Hide", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                    }
                                 }
                             }
-                        } else {
-                            Spacer(Modifier.height(0.dp))
+                            if (todoChecklist) {
+                                TextField(
+                                    value = todoSteps,
+                                    onValueChange = { todoSteps = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    placeholder = { Text("Steps, one per line…") },
+                                    singleLine = false,
+                                    minLines = 2,
+                                    maxLines = 6,
+                                    shape = RoundedCornerShape(24.dp),
+                                    colors = fieldColors,
+                                    keyboardOptions = KeyboardOptions(
+                                        capitalization = KeyboardCapitalization.Sentences,
+                                        imeAction = ImeAction.Default,
+                                    ),
+                                )
+                            } else if (text.isBlank() && onDemandRoutines.isNotEmpty()) {
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    onDemandRoutines.forEach { routine ->
+                                        AssistChip(
+                                            onClick = {
+                                                TodoStore.startRoutine(routine)
+                                                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                                onClose()
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    painterResource(R.drawable.ic_play),
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            },
+                                            label = { Text(routine.text, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                     CaptureTab.REMIND -> {
@@ -800,40 +897,6 @@ private fun CaptureSheetContent(
     ) {
         when (tab) {
             CaptureTab.TODO -> {
-                val stepsBg by animateColorAsState(
-                    if (todoChecklist) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-                    label = "todo-checklist-bg",
-                )
-                val stepsFg by animateColorAsState(
-                    if (todoChecklist) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                    label = "todo-checklist-fg",
-                )
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = stepsBg,
-                    contentColor = stepsFg,
-                    modifier = Modifier
-                        .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(50))
-                        .semantics { role = Role.Checkbox; selected = todoChecklist }
-                        .clickable {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            todoChecklist = !todoChecklist
-                        },
-                ) {
-                    Row(
-                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            painterResource(if (todoChecklist) R.drawable.ic_check_circle else R.drawable.ic_circle),
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Checklist", style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                    }
-                }
                 SavedCountPill(added)
                 Spacer(Modifier.weight(1f))
                 if (text.isNotBlank()) {
@@ -842,12 +905,26 @@ private fun CaptureSheetContent(
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text("+ Another") }
-                    Button(
-                        onClick = { saveTodo(closeAfter = true) },
-                        colors = ctaColors,
-                        shapes = ButtonDefaults.shapes(),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) { Text("Add") }
+                    // Tap Add saves using the selected placement; long-press Add jumps straight to Today #1.
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(50))
+                            .combinedClickable(
+                                onClick = { saveTodo(closeAfter = true) },
+                                onLongClick = { saveTodo(closeAfter = true, forceTop = true) },
+                            ),
+                    ) {
+                        Box(
+                            Modifier.padding(horizontal = 24.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("Add", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
                 } else if (added > 0) {
                     Button(
                         onClick = onClose,

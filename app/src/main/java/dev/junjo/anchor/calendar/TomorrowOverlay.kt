@@ -201,6 +201,28 @@ internal fun TomorrowStopCard(
                             }
                         }
                     }
+                    is WakeAlarmStatus.MaskedByAnchor -> {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "Can't verify morning alarm — an Anchor alarm/timer is earlier",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) {
+                                    Text("Check")
+                                }
+                            }
+                        }
+                    }
                     is WakeAlarmStatus.MissingOrLate -> {
                         val suggestedLabel = LocalTime.of(wake.suggestedHour, wake.suggestedMinute)
                             .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))

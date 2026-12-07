@@ -35,8 +35,31 @@ data class Todo(
     val order: Double? = null,
     /** Optional inline checklist sub-steps stored in [Checklist] format (`☐ ` / `☑ ` lines). */
     val steps: String? = null,
+    /** False = Today (shown in Bubble, Widget, Lock screen). True = Whenever (quiet Home section only). */
+    val later: Boolean = false,
+    /** Whole-item privacy spoiler: masked as •••••• on public surfaces until ephemerally peeked. */
+    val spoiler: Boolean = false,
 ) {
     val isActive: Boolean get() = !deleted && doneAt == null
+
+    /** True when the title embeds Discord-style inline `||secret||` segments. */
+    val hasInlineSpoiler: Boolean get() = SPOILER_REGEX.containsMatchIn(text)
+
+    /** True when this to-do should render masked on public surfaces (Bubble pill, Widget, Lock screen, unpeeked rows). */
+    val isMaskedByDefault: Boolean get() = spoiler || hasInlineSpoiler
+
+    /**
+     * Privacy-safe display title:
+     * - [revealed] == true: shows full text with any `||` delimiters stripped cleanly.
+     * - [revealed] == false && [spoiler]: masks the entire title as `••••••`.
+     * - [revealed] == false && inline `||secret||`: keeps the visible cue and masks only the secret (`••••`).
+     */
+    fun displayText(revealed: Boolean = false): String = when {
+        revealed -> text.replace(SPOILER_REGEX, "$1").replace(Regex("\\s{2,}"), " ").trim()
+        spoiler -> MASKED_FULL
+        hasInlineSpoiler -> text.replace(SPOILER_REGEX, MASKED_INLINE).replace(Regex("\\s{2,}"), " ").trim()
+        else -> text
+    }
 
     /** Parsed non-blank checklist sub-steps attached to this to-do. */
     val checklistItems: List<NoteLine.Item>
@@ -74,9 +97,15 @@ data class Todo(
         if (firedAt != null) put("firedAt", firedAt)
         if (order != null) put("order", order)
         if (!steps.isNullOrBlank()) put("steps", steps)
+        if (later) put("later", true)
+        if (spoiler) put("spoiler", true)
     }
 
     companion object {
+        internal val SPOILER_REGEX = Regex("\\|\\|(.+?)\\|\\|")
+        const val MASKED_FULL = "••••••"
+        const val MASKED_INLINE = "••••"
+
         fun fromJson(o: JSONObject) = Todo(
             id = o.getString("id"),
             text = o.getString("text"),
@@ -90,12 +119,17 @@ data class Todo(
             firedAt = if (o.has("firedAt") && !o.isNull("firedAt")) o.getLong("firedAt") else null,
             order = if (o.has("order") && !o.isNull("order")) o.getDouble("order") else null,
             steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
+            later = o.optBoolean("later", false),
+            spoiler = o.optBoolean("spoiler", false),
         )
     }
 }
 
-/** Untouched ordinary to-dos ask "Still on?" after three days. */
+/** Untouched Today to-dos ask "Still on?" after three days. */
 const val STALE_MS = 3L * 24 * 60 * 60 * 1000
+
+/** Untouched Whenever to-dos get a relaxed 14-day window before asking "Still on?". */
+const val WHENEVER_STALE_MS = 14L * 24 * 60 * 60 * 1000
 
 /** Spacing between fractional sort positions; wide enough to allow dozens of bisections without rebalancing. */
 const val ORDER_STEP = 1000.0
@@ -108,13 +142,23 @@ fun startOfToday(): Long =
 
 // The views of the list that the screen, widget and notification all share.
 
-/** To-dos still to do, in manual sort order (smaller [Todo.order] first; legacy items fall back cleanly). */
-fun List<Todo>.active(): List<Todo> =
+/** Every open to-do (both Today and Whenever), in manual sort order. */
+fun List<Todo>.allOpen(): List<Todo> =
     filter { it.isActive }.sortedWith(compareBy<Todo> { it.effectiveOrder() }.thenBy { it.createdAt }.thenBy { it.id })
 
-/** To-dos untouched for at least 3 days. Never routine to-dos (ordinary #1 to-dos are still checked). */
+/** Open Today to-dos (the focused set shown in Bubble, Widget, Lock screen, and Sort mode). */
+fun List<Todo>.active(): List<Todo> =
+    filter { it.isActive && !it.later }.sortedWith(compareBy<Todo> { it.effectiveOrder() }.thenBy { it.createdAt }.thenBy { it.id })
+
+/** Open Whenever ("appena hai tempo e modo") to-dos shown quietly below Today on Home. */
+fun List<Todo>.whenever(): List<Todo> =
+    filter { it.isActive && it.later }.sortedWith(compareBy<Todo> { it.effectiveOrder() }.thenBy { it.createdAt }.thenBy { it.id })
+
+/** To-dos untouched past their tier window (3d for Today, 14d for Whenever). Never routine to-dos. */
 fun List<Todo>.stale(now: Long = System.currentTimeMillis()): List<Todo> =
-    active().filter { it.reminderId == null && now - it.updatedAt >= STALE_MS }
+    allOpen().filter {
+        it.reminderId == null && now - it.updatedAt >= if (it.later) WHENEVER_STALE_MS else STALE_MS
+    }
 
 /**
  * Pure fractional-index reorder: moves [movedId] between [beforeId] and [afterId].

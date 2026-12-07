@@ -17,15 +17,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +69,7 @@ import dev.junjo.anchor.data.Checklist
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.reminders.Reminders
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -118,7 +122,8 @@ private fun ReminderRow(
             }
         }
         val count = r.stepCount
-        if (count > 0) "$base · $count ${if (count == 1) "step" else "steps"}" else base
+        val withSteps = if (count > 0) "$base · $count ${if (count == 1) "step" else "steps"}" else base
+        if (r.addAsGoal && r.nudgeMinutes > 0 && !r.onDemand) "$withSteps · nudge ${shortDuration(r.nudgeMinutes)}" else withSteps
     }
     Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
         Row(
@@ -198,6 +203,12 @@ fun ReminderSheet(
         mutableIntStateOf(initial?.takeIf { !it.once && !it.onDemand && !it.repeatsByInterval }?.days ?: Reminder.ALL_DAYS)
     }
     var addAsGoal by rememberSaveable { mutableStateOf(initial?.addAsGoal ?: true) }
+    var nudgeMinutes by rememberSaveable { mutableIntStateOf(initial?.nudgeMinutes ?: 0) }
+    // Per-day time overrides (only for DAYS mode): day -> minutes since midnight.
+    var dayTimes by remember(initial?.id) { mutableStateOf(initial?.dayTimes.orEmpty()) }
+    // When non-null, shows a compact TimePicker dialog for editing/creating an override time group.
+    // Pair(oldMinutesOrNull, targetDaysMask).
+    var editingOverride by remember { mutableStateOf<Pair<Int?, Int>?>(null) }
     // New one-offs ring by default; new routines default quiet; existing reminders keep their setting.
     var alarm by rememberSaveable { mutableStateOf(initial?.alarm ?: (initialMode == ScheduleMode.ONCE)) }
     var everyDays by rememberSaveable {
@@ -289,15 +300,20 @@ fun ReminderSheet(
                 once = true,
                 steps = cleanSteps,
                 onDemand = false,
+                nudgeMinutes = if (addAsGoal) nudgeMinutes else 0,
+                dayTimes = emptyMap(),
             )
         }
-        val baseReminder = initial ?: Reminder.new(text, time.hour, time.minute, days, addAsGoal, cleanSteps)
+        val (normH, normM, normDayTimes) = if (mode == ScheduleMode.DAYS) {
+            Reminder.normalizeDayTimes(time.hour, time.minute, days, dayTimes)
+        } else Triple(time.hour, time.minute, emptyMap())
+        val baseReminder = initial ?: Reminder.new(text, normH, normM, days, addAsGoal, cleanSteps)
         val sameCycle = initial != null && !initial.once && !initial.onDemand && initial.everyMinutes == everyMinutes &&
-            initial.hour == time.hour && initial.minute == time.minute
+            initial.hour == normH && initial.minute == normM
         return baseReminder.copy(
             text = text,
-            hour = time.hour,
-            minute = time.minute,
+            hour = normH,
+            minute = normM,
             days = if (mode == ScheduleMode.DAYS) days else 0,
             addAsGoal = addAsGoal,
             enabled = initial?.enabled ?: true,
@@ -306,11 +322,52 @@ fun ReminderSheet(
             startAt = when {
                 everyMinutes == 0 -> 0
                 sameCycle -> initial.startAt
-                else -> Reminder.intervalStart(time.hour, time.minute, everyMinutes)
+                else -> Reminder.intervalStart(normH, normM, everyMinutes)
             },
             once = false,
             steps = cleanSteps,
             onDemand = false,
+            nudgeMinutes = if (addAsGoal) nudgeMinutes else 0,
+            dayTimes = normDayTimes,
+        )
+    }
+
+    editingOverride?.let { (oldMins, targetMask) ->
+        val baseMins = time.hour * 60 + time.minute
+        val initMins = oldMins ?: ((baseMins + 120) % Reminder.DAY_MINUTES)
+        val overridePicker = rememberTimePickerState(
+            initialHour = initMins / 60,
+            initialMinute = initMins % 60,
+            is24Hour = DateFormat.is24HourFormat(ctx),
+        )
+        AlertDialog(
+            onDismissRequest = { editingOverride = null },
+            title = { Text(if (oldMins == null) "Other time" else "Change time") },
+            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = overridePicker) } },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val pickedMins = overridePicker.hour * 60 + overridePicker.minute
+                        val next = dayTimes.toMutableMap()
+                        // Remove old group entries if editing an existing group.
+                        if (oldMins != null) {
+                            dayTimes.filterValues { it == oldMins }.keys.forEach { next.remove(it) }
+                        }
+                        DayOfWeek.entries.forEach { dow ->
+                            if (targetMask and (1 shl (dow.value - 1)) != 0) {
+                                if (pickedMins == baseMins) next.remove(dow) else next[dow] = pickedMins
+                            }
+                        }
+                        dayTimes = next
+                        editingOverride = null
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) { Text("Set") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingOverride = null }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
     }
 
@@ -403,12 +460,122 @@ fun ReminderSheet(
                     Text("At", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
                     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = time) }
                     Text("Repeat on", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
-                    DayPicker(days, onChange = { days = it })
+                    DayPicker(days, onChange = { nextDays ->
+                        days = nextDays
+                        dayTimes = dayTimes.filterKeys { nextDays and (1 shl (it.value - 1)) != 0 }
+                    })
                     Row(Modifier.padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         TextButton(onClick = { days = Reminder.ALL_DAYS }, shapes = ButtonDefaults.shapes()) { Text("Every day") }
-                        TextButton(onClick = { days = Reminder.WEEKDAYS }, shapes = ButtonDefaults.shapes()) { Text("Weekdays") }
-                        TextButton(onClick = { days = Reminder.WEEKEND }, shapes = ButtonDefaults.shapes()) { Text("Weekends") }
+                        TextButton(onClick = {
+                            days = Reminder.WEEKDAYS
+                            dayTimes = dayTimes.filterKeys { Reminder.WEEKDAYS and (1 shl (it.value - 1)) != 0 }
+                        }, shapes = ButtonDefaults.shapes()) { Text("Weekdays") }
+                        TextButton(onClick = {
+                            days = Reminder.WEEKEND
+                            dayTimes = dayTimes.filterKeys { Reminder.WEEKEND and (1 shl (it.value - 1)) != 0 }
+                        }, shapes = ButtonDefaults.shapes()) { Text("Weekends") }
                     }
+
+                    // Compact per-day time override groups (zero bloat when unused; 1 tap defaults to Sat–Sun).
+                    val baseMins = time.hour * 60 + time.minute
+                    val activeOverrides = dayTimes.filter { (dow, mins) ->
+                        (days and (1 shl (dow.value - 1)) != 0) && mins != baseMins
+                    }
+                    val overrideGroups = activeOverrides.entries
+                        .groupBy({ it.value }, { it.key })
+                        .entries
+                        .sortedBy { it.value.minOf { d -> d.value } }
+                    val baseDaysRemaining = DayOfWeek.entries.filter { dow ->
+                        (days and (1 shl (dow.value - 1)) != 0) && dow !in activeOverrides
+                    }
+                    val timeFmt = remember { DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT) }
+
+                    overrideGroups.forEach { (overrideMins, groupDays) ->
+                        var groupMask = 0
+                        groupDays.forEach { groupMask = groupMask or (1 shl (it.value - 1)) }
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    LocalTime.of(overrideMins / 60, overrideMins % 60).format(timeFmt),
+                                    style = MaterialTheme.typography.titleSmallEmphasized,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { editingOverride = overrideMins to groupMask }
+                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    DayOfWeek.entries.forEach { dow ->
+                                        val enabled = days and (1 shl (dow.value - 1)) != 0
+                                        if (!enabled) return@forEach
+                                        val inGroup = dow in groupDays
+                                        Box(
+                                            Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (inGroup) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.surfaceContainerHighest,
+                                                )
+                                                .clickable {
+                                                    val next = dayTimes.toMutableMap()
+                                                    if (inGroup) next.remove(dow) else next[dow] = overrideMins
+                                                    dayTimes = next
+                                                },
+                                            contentAlignment = Alignment.Center,
+                                        ) {
+                                            Text(
+                                                Reminder.SHORT_NAMES[dow.value - 1].take(1),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (inGroup) MaterialTheme.colorScheme.onPrimary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { dayTimes = dayTimes.filterValues { it != overrideMins } },
+                                    shapes = IconButtonDefaults.shapes(),
+                                    modifier = Modifier.size(34.dp),
+                                ) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_close),
+                                        contentDescription = "Remove time override",
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (Integer.bitCount(days) > 1 && baseDaysRemaining.size > 1) {
+                        TextButton(
+                            onClick = {
+                                val freeWeekend = baseDaysRemaining.filter {
+                                    it == DayOfWeek.SATURDAY || it == DayOfWeek.SUNDAY
+                                }
+                                val seedDays = if (freeWeekend.isNotEmpty() && freeWeekend.size < baseDaysRemaining.size) {
+                                    freeWeekend
+                                } else {
+                                    listOf(baseDaysRemaining.last())
+                                }
+                                var seedMask = 0
+                                seedDays.forEach { seedMask = seedMask or (1 shl (it.value - 1)) }
+                                editingOverride = null to seedMask
+                            },
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.padding(top = 2.dp),
+                        ) { Text("+ Other time on some days") }
+                    }
+
                     if (canSave) {
                         Reminders.next(draft())?.let {
                             Text(
@@ -513,6 +680,31 @@ fun ReminderSheet(
                     }
                     Spacer(Modifier.width(12.dp))
                     Switch(checked = addAsGoal, onCheckedChange = { addAsGoal = it })
+                }
+
+                if (addAsGoal) {
+                    Text("Keep nudging until done", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 2.dp))
+                    Text(
+                        "Flashes the floating pill until you tick it off (silent, max 4×).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        Reminders.NUDGE_PRESETS.forEachIndexed { idx, mins ->
+                            SegmentedButton(
+                                selected = nudgeMinutes == mins,
+                                onClick = { nudgeMinutes = mins },
+                                shape = SegmentedButtonDefaults.itemShape(idx, Reminders.NUDGE_PRESETS.size),
+                            ) {
+                                Text(
+                                    if (mins == 0) "Off" else shortDuration(mins),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Clip,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

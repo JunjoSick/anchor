@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import dev.junjo.anchor.R
@@ -15,8 +16,9 @@ import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
-import dev.junjo.anchor.data.active
+import dev.junjo.anchor.data.allOpen
 import dev.junjo.anchor.notify.Notifications
+import dev.junjo.anchor.overlay.FloatingGoals
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,6 +38,16 @@ import java.time.temporal.ChronoUnit
  * A reminder is either a normal notification, or an alarm that rings and fills the screen
  * until it's answered, for the things that can't be missed.
  */
+/** Active visual follow-up nudge for a fired reminder whose to-do is still open. */
+data class ActiveReminderNudge(
+    val reminderId: String,
+    val todoId: String,
+    val label: String,
+    val count: Int,
+    val sinceMs: Long,
+    val flashPending: Boolean = false,
+)
+
 object Reminders {
     const val ACTION_FIRE = "dev.junjo.anchor.reminder.FIRE"
     const val ACTION_SNOOZED = "dev.junjo.anchor.reminder.SNOOZED"
@@ -43,12 +55,15 @@ object Reminders {
     const val ACTION_DISMISS = "dev.junjo.anchor.reminder.DISMISS"
     const val ACTION_DONE = "dev.junjo.anchor.reminder.DONE"
     const val ACTION_SILENCE = "dev.junjo.anchor.reminder.SILENCE"
+    const val ACTION_NUDGE = "dev.junjo.anchor.reminder.NUDGE"
     const val EXTRA_ID = "reminder_id"
     const val EXTRA_GOAL = "goal_id"
     const val EXTRA_SNOOZE_MINUTES = "snooze_minutes"
     const val EXTRA_SNOOZE_AT = "snooze_at"
     const val SNOOZE_MINUTES = 10
     val SNOOZE_PRESETS = listOf(10, 30, 60)
+    val NUDGE_PRESETS = listOf(0, 15, 30, 60)
+    const val MAX_NUDGES = 4
 
     /** Like a clock app, an alarm stops ringing after a while if nobody is there to hear it. */
     private const val RING_FOR_MS = 5 * 60_000L
@@ -57,9 +72,18 @@ object Reminders {
     private val _ringing = MutableStateFlow<Set<String>>(emptySet())
     val ringing: StateFlow<Set<String>> = _ringing.asStateFlow()
 
+    /** Active non-tuckable visual nudge shown on the floating pill while a nagging reminder stays undone. */
+    private val _activeNudge = MutableStateFlow<ActiveReminderNudge?>(null)
+    val activeNudge: StateFlow<ActiveReminderNudge?> = _activeNudge.asStateFlow()
+
+    /** Incremented when the floating pill should run `flashThreeTimes()` for an overdue reminder nudge. */
+    private val _nudgeFlashSerial = MutableStateFlow(0)
+    val nudgeFlashSerial: StateFlow<Int> = _nudgeFlashSerial.asStateFlow()
+
     fun scheduleAll(ctx: Context) {
         ReminderStore.reminders.value.forEach { schedule(ctx, it) }
         restoreSnoozes(ctx)
+        restoreNudges(ctx)
     }
 
     fun schedule(ctx: Context, r: Reminder) {
@@ -68,6 +92,7 @@ object Reminders {
         am.cancel(pi)
         if (r.deleted || !r.enabled || r.onDemand) {
             answered(ctx, r.id)
+            cancelNudgeForReminder(ctx, r.id)
             return
         }
         val at = next(r) ?: return
@@ -86,7 +111,7 @@ object Reminders {
         for (i in 0..7L) {
             val date = now.toLocalDate().plusDays(i)
             if (!r.isOn(date.dayOfWeek)) continue
-            val time = date.atTime(r.hour, r.minute).atZone(now.zone)
+            val time = date.atTime(r.timeOn(date.dayOfWeek)).atZone(now.zone)
             if (time.isAfter(now)) return time.toInstant().toEpochMilli()
         }
         return null
@@ -120,8 +145,10 @@ object Reminders {
         when (intent.action) {
             ACTION_FIRE -> fire(ctx, id, snoozed = false, goalId = null)
             ACTION_SNOOZED -> fire(ctx, id, snoozed = true, goalId = goalId)
+            ACTION_NUDGE -> onNudgeFired(ctx, id, goalId)
             ACTION_SNOOZE -> {
                 answered(ctx, id)
+                cancelNudgeForReminder(ctx, id)
                 val r = ReminderStore.find(id)
                 if (r == null || r.deleted || !r.enabled) return
                 val explicitAt = intent.getLongExtra(EXTRA_SNOOZE_AT, 0L)
@@ -134,9 +161,14 @@ object Reminders {
             ACTION_DISMISS -> {
                 // Silences the alarm/notification while keeping the newly added to-do active on the list.
                 answered(ctx, id)
+                val r = ReminderStore.find(id)
+                if (r != null && !r.deleted && r.enabled && r.addAsGoal && r.nudgeMinutes > 0 && !goalId.isNullOrBlank()) {
+                    armNudge(ctx, r, goalId, count = 0)
+                }
             }
             ACTION_DONE -> {
                 answered(ctx, id)
+                cancelNudgeForReminder(ctx, id)
                 goalId?.let { TodoStore.setDone(it, true) }
             }
             ACTION_SILENCE -> {
@@ -177,8 +209,15 @@ object Reminders {
     internal fun resolveOccurrence(active: List<Todo>, reminderId: String, text: String, now: Long): Occurrence {
         val byId = active.firstOrNull { it.reminderId == reminderId }
         if (byId != null) return Occurrence.Reuse(byId.id, attachReminderId = null, attachFiredAt = null)
-        val byText = active.firstOrNull { it.reminderId == null && it.text.equals(text, ignoreCase = true) }
-        if (byText != null) return Occurrence.Reuse(byText.id, attachReminderId = reminderId, attachFiredAt = now)
+        // Also reuse an open to-do with matching title even if linked to another routine (prevents duplicates).
+        val byText = active.firstOrNull { it.text.equals(text, ignoreCase = true) }
+        if (byText != null) {
+            return Occurrence.Reuse(
+                byText.id,
+                attachReminderId = if (byText.reminderId == null) reminderId else null,
+                attachFiredAt = if (byText.firedAt == null) now else null,
+            )
+        }
         return Occurrence.Create(reminderId, firedAt = now)
     }
 
@@ -191,9 +230,9 @@ object Reminders {
             schedule(ctx, r) // The next one.
             if (r.addAsGoal) {
                 val now = System.currentTimeMillis()
-                val active = TodoStore.todos.value.active()
+                val open = TodoStore.todos.value.allOpen()
                 todoId = if (!r.once) {
-                    when (val decision = resolveOccurrence(active, r.id, r.text, now)) {
+                    when (val decision = resolveOccurrence(open, r.id, r.text, now)) {
                         is Occurrence.Create -> TodoStore.addFromRoutine(r.text, decision.reminderId, decision.firedAt, steps = r.steps)?.id
                         is Occurrence.Reuse -> {
                             if (decision.attachReminderId != null && decision.attachFiredAt != null) {
@@ -205,18 +244,23 @@ object Reminders {
                         }
                     }
                 } else {
-                    val existing = active.firstOrNull { it.text.equals(r.text, ignoreCase = true) }
+                    val existing = open.firstOrNull { it.text.equals(r.text, ignoreCase = true) }
                     if (existing != null) {
                         TodoStore.putFirst(existing.id)
                         existing.id
                     } else {
-                        TodoStore.add(r.text, putFirst = true, steps = r.steps)?.id
+                        TodoStore.add(r.text, putFirst = true, steps = r.steps, later = false)?.id
                     }
                 }
             }
         }
         // The to-do may have been ticked off during a snooze; then there is nothing left to remind.
         if (snoozed && todoId != null && TodoStore.find(todoId)?.isActive == false) return
+
+        // Arm the first non-waking visual nudge cycle if opted-in on this reminder.
+        if (r.addAsGoal && r.nudgeMinutes > 0 && todoId != null) {
+            armNudge(ctx, r, todoId, count = 0)
+        }
 
         post(ctx, r, todoId, loud = r.alarm)
         if (r.alarm) {
@@ -265,12 +309,149 @@ object Reminders {
     }
 
     private fun scheduleAlarm(ctx: Context, am: AlarmManager, alarm: Boolean, at: Long, pi: PendingIntent) {
-        if (alarm && am.canScheduleExactAlarms()) {
-            // The kind of alarm a clock app uses: always on time, and shown as the next alarm.
+        val pm = ctx.getSystemService(PowerManager::class.java)
+        val exempt = pm?.isIgnoringBatteryOptimizations(ctx.packageName) == true
+        if (alarm && !exempt && am.canScheduleExactAlarms()) {
+            // Only use setAlarmClock when battery optimization exemption is missing; otherwise
+            // setExactAndAllowWhileIdle fires on time without masking Android's next wake alarm.
             am.setAlarmClock(AlarmManager.AlarmClockInfo(at, Notifications.openApp(ctx)), pi)
         } else {
             exact(am, at, pi)
         }
+    }
+
+    // --- Visual follow-up nudges while a reminder's to-do stays open (non-waking RTC, max 4×) ---
+
+    private fun nudgePrefs(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences("reminder_nudges", Context.MODE_PRIVATE)
+
+    private fun armNudge(ctx: Context, r: Reminder, todoId: String, count: Int) {
+        if (r.nudgeMinutes <= 0 || count >= MAX_NUDGES) {
+            clearStoredNudge(ctx, r.id)
+            return
+        }
+        val at = System.currentTimeMillis() + r.nudgeMinutes * 60_000L
+        nudgePrefs(ctx).edit { putString(r.id, "$at|$todoId|$count") }
+        scheduleNonWakingExact(ctx.getSystemService(AlarmManager::class.java), at, broadcast(ctx, ACTION_NUDGE, r.id, todoId))
+    }
+
+    private fun onNudgeFired(ctx: Context, reminderId: String, intentGoalId: String?) {
+        val raw = nudgePrefs(ctx).getString(reminderId, null)
+        val parts = raw?.split("|")
+        val storedTodoId = parts?.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: intentGoalId
+        val prevCount = parts?.getOrNull(2)?.toIntOrNull() ?: 0
+        val r = ReminderStore.find(reminderId)
+        val todo = storedTodoId?.let { TodoStore.find(it) }
+        if (r == null || r.deleted || !r.enabled || r.nudgeMinutes <= 0 || todo == null || !todo.isActive) {
+            cancelNudgeForReminder(ctx, reminderId)
+            return
+        }
+        val nextCount = prevCount + 1
+        TodoStore.putFirst(todo.id)
+        val fresh = TodoStore.find(todo.id) ?: todo
+        val label = fresh.displayText(revealed = false)
+        val isInteractive = ctx.getSystemService(PowerManager::class.java)?.isInteractive ?: true
+
+        if (FloatingGoals.isOn(ctx)) {
+            _activeNudge.value = ActiveReminderNudge(
+                reminderId = reminderId,
+                todoId = fresh.id,
+                label = label,
+                count = nextCount,
+                sinceMs = fresh.firedAt ?: fresh.createdAt,
+                flashPending = !isInteractive,
+            )
+            if (isInteractive) _nudgeFlashSerial.update { it + 1 }
+            FloatingGoals.sync(ctx)
+        } else {
+            val quiet = NotificationCompat.Builder(ctx, Notifications.CH_REMINDER)
+                .setSmallIcon(R.drawable.ic_bell)
+                .setContentTitle(label)
+                .setContentText("Still on your list")
+                .setCategory(NotificationCompat.CATEGORY_REMINDER)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+                .setAutoCancel(true)
+                .setContentIntent(Notifications.openApp(ctx))
+                .build()
+            Notifications.post(ctx, notificationId(reminderId), quiet)
+        }
+
+        if (nextCount < MAX_NUDGES) {
+            armNudge(ctx, r, fresh.id, nextCount)
+        } else {
+            clearStoredNudge(ctx, reminderId)
+        }
+    }
+
+    /** Called by `FloatingGoalsService` on `SCREEN_ON` / `RESUMED` so pocket-fired nudges flash visibly. */
+    fun consumePendingNudgeFlash() {
+        val cur = _activeNudge.value ?: return
+        if (cur.flashPending) {
+            _activeNudge.value = cur.copy(flashPending = false)
+            _nudgeFlashSerial.update { it + 1 }
+        }
+    }
+
+    /** Escape hatch ("Later" inside ExpandedList): lets the user re-tuck the pill until the next cycle. */
+    fun acknowledgeNudgeForNow() {
+        _activeNudge.value = null
+    }
+
+    /** Cancels any armed/active follow-up nudge immediately when its to-do is ticked Done or deleted. */
+    fun cancelNudgeForTodo(ctx: Context, todoId: String) {
+        val prefs = nudgePrefs(ctx)
+        val matching = prefs.all.entries.mapNotNull { (remId, value) ->
+            val storedTodo = (value as? String)?.split("|")?.getOrNull(1)
+            if (storedTodo == todoId) remId else null
+        }
+        matching.forEach { cancelNudgeForReminder(ctx, it) }
+        if (_activeNudge.value?.todoId == todoId) _activeNudge.value = null
+    }
+
+    private fun cancelNudgeForReminder(ctx: Context, reminderId: String) {
+        clearStoredNudge(ctx, reminderId)
+        ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, reminderId, null))
+        if (_activeNudge.value?.reminderId == reminderId) _activeNudge.value = null
+    }
+
+    private fun clearStoredNudge(ctx: Context, reminderId: String) {
+        nudgePrefs(ctx).edit { remove(reminderId) }
+    }
+
+    /** Restores pending nudges after reboot or fires any overdue non-waking nudge when the user wakes the phone. */
+    fun restoreNudges(ctx: Context, fireOverdue: Boolean = false) {
+        val prefs = nudgePrefs(ctx)
+        val entries = prefs.all
+        if (entries.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val am = ctx.getSystemService(AlarmManager::class.java)
+        val drop = mutableListOf<String>()
+        val overdue = mutableListOf<Pair<String, String>>()
+        entries.forEach { (remId, raw) ->
+            val parts = (raw as? String)?.split("|")
+            val at = parts?.getOrNull(0)?.toLongOrNull()
+            val todoId = parts?.getOrNull(1)?.takeIf { it.isNotEmpty() }
+            val count = parts?.getOrNull(2)?.toIntOrNull() ?: 0
+            val r = ReminderStore.find(remId)
+            val todo = todoId?.let { TodoStore.find(it) }
+            if (at == null || todoId == null || count >= MAX_NUDGES || r == null || r.deleted || !r.enabled || r.nudgeMinutes <= 0 || todo == null || !todo.isActive) {
+                drop += remId
+            } else if (at <= now) {
+                if (fireOverdue) overdue += remId to todoId
+                else scheduleNonWakingExact(am, now + 5_000L, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+            } else {
+                scheduleNonWakingExact(am, at, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+            }
+        }
+        if (drop.isNotEmpty()) prefs.edit { drop.forEach { remove(it) } }
+        overdue.forEach { (remId, todoId) -> onNudgeFired(ctx, remId, todoId) }
+    }
+
+    /** Exact while awake, zero Doze wakeups while asleep (`AlarmManager.RTC`). */
+    private fun scheduleNonWakingExact(am: AlarmManager, at: Long, pi: PendingIntent) {
+        if (am.canScheduleExactAlarms()) am.setExact(AlarmManager.RTC, at, pi)
+        else am.set(AlarmManager.RTC, at, pi)
     }
 
     private fun snoozePrefs(ctx: Context) =

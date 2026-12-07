@@ -10,7 +10,7 @@ import androidx.core.app.NotificationCompat
 import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.TodoStore
-import dev.junjo.anchor.data.active
+import dev.junjo.anchor.data.allOpen
 import dev.junjo.anchor.notify.Notifications
 import java.time.LocalDate
 import java.time.ZoneId
@@ -74,11 +74,9 @@ object CalendarAlerts {
         am.cancel(basePi)
         if (minTrigger == null) return
 
-        val needsAlarm = all.any { it.triggerAt <= minTrigger + 2_000L && it.alarm }
         val pi = broadcast(ctx, minTrigger)
-        if (needsAlarm && am.canScheduleExactAlarms()) {
-            am.setAlarmClock(AlarmManager.AlarmClockInfo(minTrigger, Notifications.openApp(ctx)), pi)
-        } else if (am.canScheduleExactAlarms()) {
+        // Use setExactAndAllowWhileIdle (not setAlarmClock) so event alerts never mask the user's Clock wake alarm.
+        if (am.canScheduleExactAlarms()) {
             am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, minTrigger, pi)
         } else {
             am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, minTrigger, pi)
@@ -138,10 +136,10 @@ object CalendarAlerts {
         // Same-day alerts put the event on the active To-do list (deduping if already open);
         // multi-day advance alerts stay informational so they don't pollute today's "do shortly" list.
         if (planned.addAsGoal && !isAdvance) {
-            val active = TodoStore.todos.value.active()
-            val existing = active.firstOrNull { it.text.equals(planned.title, ignoreCase = true) }
+            val open = TodoStore.todos.value.allOpen()
+            val existing = open.firstOrNull { it.text.equals(planned.title, ignoreCase = true) }
             if (existing != null) TodoStore.putFirst(existing.id)
-            else TodoStore.add(planned.title, putFirst = true)
+            else TodoStore.add(planned.title, putFirst = true, later = false)
         }
 
         val channel = if (planned.alarm) Notifications.CH_REMINDER_ALARM else Notifications.CH_REMINDER

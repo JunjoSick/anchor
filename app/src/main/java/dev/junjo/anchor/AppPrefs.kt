@@ -16,6 +16,7 @@ object AppPrefs {
     private const val READY_MINUTES = "ready_minutes"
     private const val BUBBLE_NUDGE = "bubble_nudge"
     private const val ANTI_DRIFT = "anti_drift"
+    private const val NEW_TODO_AT_TOP = "new_todo_at_top"
     private const val MORNING_BRIEFING_MINUTES = "morning_briefing_minutes"
     private const val EVENING_BRIEFING_MINUTES = "evening_briefing_minutes"
     private const val TODAY_ACK_DATE = "today_ack_date"
@@ -28,6 +29,9 @@ object AppPrefs {
     private val _antiDrift = MutableStateFlow(true)
     val antiDriftFlow: StateFlow<Boolean> = _antiDrift.asStateFlow()
 
+    private val _newTodoAtTop = MutableStateFlow(false)
+    val newTodoAtTopFlow: StateFlow<Boolean> = _newTodoAtTop.asStateFlow()
+
     private val _hiddenCalendars = MutableStateFlow<Set<Long>>(emptySet())
     val hiddenCalendarsFlow: StateFlow<Set<Long>> = _hiddenCalendars.asStateFlow()
 
@@ -35,6 +39,7 @@ object AppPrefs {
         val p = prefs(ctx)
         _bubbleNudge.value = p.getBoolean(BUBBLE_NUDGE, false)
         _antiDrift.value = p.getBoolean(ANTI_DRIFT, true)
+        _newTodoAtTop.value = p.getBoolean(NEW_TODO_AT_TOP, false)
         _hiddenCalendars.value = p.getStringSet(HIDDEN_CALENDAR_IDS, emptySet())
             ?.mapNotNull { it.toLongOrNull() }?.toSet().orEmpty()
     }
@@ -67,6 +72,14 @@ object AppPrefs {
     fun setAntiDrift(ctx: Context, on: Boolean) {
         prefs(ctx).edit { putBoolean(ANTI_DRIFT, on) }
         _antiDrift.value = on
+    }
+
+    /** Whether newly added Today to-dos default to the top (true) or bottom (false) of the list. */
+    fun newTodoAtTop(ctx: Context) = prefs(ctx).getBoolean(NEW_TODO_AT_TOP, false)
+
+    fun setNewTodoAtTop(ctx: Context, atTop: Boolean) {
+        prefs(ctx).edit { putBoolean(NEW_TODO_AT_TOP, atTop) }
+        _newTodoAtTop.value = atTop
     }
 
     fun askedNotifications(ctx: Context) = prefs(ctx).getBoolean(ASKED_NOTIFICATIONS, false)
