@@ -303,10 +303,10 @@ private enum class CaptureTab(val label: String, val icon: Int) {
     FOCUS("Focus", R.drawable.ic_play),
 }
 
-private enum class TodoPlacement(val label: String, val icon: Int) {
-    TODAY_BOTTOM("Today", R.drawable.ic_vertical_align_bottom),
-    TODAY_TOP("Top", R.drawable.ic_vertical_align_top),
-    WHENEVER("Whenever", R.drawable.ic_inbox),
+private enum class TodoPlacement(val label: String, val icon: Int, val description: String) {
+    TODAY_BOTTOM("Today", R.drawable.ic_vertical_align_bottom, "Bottom of Today"),
+    TODAY_TOP("Today", R.drawable.ic_vertical_align_top, "Top of Today"),
+    WHENEVER("Whenever", R.drawable.ic_inbox, "Whenever"),
     ;
 
     fun next(): TodoPlacement = when (this) {
@@ -802,13 +802,13 @@ private fun CaptureSheetContent(
                                         Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
+                                        Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                        Spacer(Modifier.width(5.dp))
                                         Icon(
                                             painterResource(placement.icon),
-                                            contentDescription = null,
+                                            contentDescription = placement.description,
                                             modifier = Modifier.size(16.dp),
                                         )
-                                        Spacer(Modifier.width(5.dp))
-                                        Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
                                     }
                                 }
                             }

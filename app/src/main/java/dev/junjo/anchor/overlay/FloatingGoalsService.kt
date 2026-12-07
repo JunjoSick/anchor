@@ -1382,16 +1382,18 @@ private fun BubbleToastBar(
         color = if (inline) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.inverseSurface,
         contentColor = if (inline) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.inverseOnSurface,
         shadowElevation = if (inline) 0.dp else 4.dp,
-        modifier = modifier
-            .clip(RoundedCornerShape(50))
-            .clickable {
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                toast.undo?.invoke()
-                onDismiss()
-            },
+        modifier = modifier,
     ) {
         Row(
-            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            Modifier
+                .heightIn(min = 32.dp)
+                .clip(RoundedCornerShape(50))
+                .clickable {
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    toast.undo?.invoke()
+                    onDismiss()
+                }
+                .padding(horizontal = if (inline) 12.dp else 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (toast.undo != null) {
@@ -1590,8 +1592,16 @@ private fun ExpandedList(
     ) {
         Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
             // The title is the drag handle; temporarily morphs into a slim inline Undo pill (0dp layout shift).
+            // Only attach bubbleDrag while showing the title: its pointerInteropFilter consumes ACTION_DOWN
+            // and would otherwise swallow taps on the inline Undo pill.
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(drag.weight(1f).padding(start = 6.dp, top = 6.dp, bottom = 6.dp), contentAlignment = Alignment.CenterStart) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .then(if (bubbleToast == null) drag else Modifier)
+                        .padding(start = 6.dp, top = 4.dp, bottom = 4.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
                     AnimatedContent(
                         targetState = bubbleToast,
                         transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(110)) },
@@ -1605,7 +1615,7 @@ private fun ExpandedList(
                                 style = MaterialTheme.typography.titleMediumEmphasized,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(vertical = 4.dp),
+                                modifier = Modifier.padding(vertical = 6.dp),
                             )
                         }
                     }
