@@ -18,7 +18,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DatePicker
@@ -33,7 +32,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
@@ -131,30 +129,21 @@ fun EventSheet(
             initialMinute = cur % 60,
             is24Hour = DateFormat.is24HourFormat(ctx),
         )
-        AlertDialog(
-            onDismissRequest = { pickingTime = null },
-            title = { Text(if (which == "start") "Start time" else "End time") },
-            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = tpState) } },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val m = tpState.hour * 60 + tpState.minute
-                        if (which == "start") {
-                            startMinute = m
-                            if (hasEnd && endMinute <= m) endMinute = (m + 60).coerceAtMost(23 * 60 + 55)
-                        } else {
-                            endMinute = m
-                            hasEnd = m > startMinute
-                        }
-                        pickingTime = null
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                ) { Text("Set") }
+        ClockTimeDialog(
+            title = if (which == "start") "Start time" else "End time",
+            state = tpState,
+            onDismiss = { pickingTime = null },
+            onConfirm = {
+                val m = tpState.hour * 60 + tpState.minute
+                if (which == "start") {
+                    startMinute = m
+                    if (hasEnd && endMinute <= m) endMinute = (m + 60).coerceAtMost(23 * 60 + 55)
+                } else {
+                    endMinute = m
+                    hasEnd = m > startMinute
+                }
+                pickingTime = null
             },
-            dismissButton = {
-                TextButton(onClick = { pickingTime = null }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
     }
 

@@ -37,7 +37,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -166,6 +165,9 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     val antiDriftPref by AppPrefs.antiDriftFlow.collectAsState()
     val antiDriftOn = usageAccess && antiDriftPref
     val newTodoAtTop by AppPrefs.newTodoAtTopFlow.collectAsState()
+    val snoozeMins by AppPrefs.snoozeMinutesFlow.collectAsState()
+    var pickingSnooze by remember { mutableStateOf(false) }
+    var pickingSnoozeCustom by remember { mutableStateOf(false) }
     var calendarGranted by remember(refresh) { mutableStateOf(DeviceCalendars.hasPermission(ctx)) }
     var calendarsExpanded by remember { mutableStateOf(false) }
     val hiddenCalendars by AppPrefs.hiddenCalendarsFlow.collectAsState()
@@ -188,6 +190,51 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         }
     }
 
+    if (pickingSnooze) {
+        AlertDialog(
+            onDismissRequest = { pickingSnooze = false },
+            title = { Text("Start in / snooze") },
+            text = {
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        "Default delay for Focus “Start in”, reminder snooze, and snoozing pinned pills.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(14.dp))
+                    DurationRow(
+                        presets = AppPrefs.SNOOZE_PRESETS,
+                        selected = snoozeMins,
+                        onSelect = {
+                            AppPrefs.setSnoozeMinutes(ctx, it)
+                            pickingSnooze = false
+                        },
+                        onOther = {
+                            pickingSnooze = false
+                            pickingSnoozeCustom = true
+                        },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickingSnooze = false }, shapes = ButtonDefaults.shapes()) { Text("Done") }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        )
+    }
+
+    if (pickingSnoozeCustom) {
+        DurationDialog(
+            title = "Start in / snooze",
+            initialMinutes = snoozeMins,
+            onDismiss = { pickingSnoozeCustom = false },
+            onPick = { mins ->
+                AppPrefs.setSnoozeMinutes(ctx, mins)
+                pickingSnoozeCustom = false
+            },
+        )
+    }
+
     pickingBriefing?.let { which ->
         val cur = if (which == "morning") morningMins else eveningMins
         val tp = rememberTimePickerState(
@@ -195,32 +242,25 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             initialMinute = cur % 60,
             is24Hour = DateFormat.is24HourFormat(ctx),
         )
-        AlertDialog(
-            onDismissRequest = { pickingBriefing = null },
-            title = { Text(if (which == "morning") "Morning Today briefing" else "Evening Tomorrow check") },
-            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = tp) } },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val m = tp.hour * 60 + tp.minute
-                        if (which == "morning") {
-                            morningMins = m
-                            AppPrefs.setMorningBriefingMinutes(ctx, m)
-                            CalendarAlerts.scheduleAll(ctx)
-                        } else {
-                            eveningMins = m
-                            AppPrefs.setEveningBriefingMinutes(ctx, m)
-                            Briefings.scheduleEvening(ctx)
-                            DayRollover.schedule(ctx, force = true)
-                            scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
-                        }
-                        pickingBriefing = null
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                ) { Text("Set") }
+        ClockTimeDialog(
+            title = if (which == "morning") "Morning Today briefing" else "Evening Tomorrow check",
+            state = tp,
+            onDismiss = { pickingBriefing = null },
+            onConfirm = {
+                val m = tp.hour * 60 + tp.minute
+                if (which == "morning") {
+                    morningMins = m
+                    AppPrefs.setMorningBriefingMinutes(ctx, m)
+                    CalendarAlerts.scheduleAll(ctx)
+                } else {
+                    eveningMins = m
+                    AppPrefs.setEveningBriefingMinutes(ctx, m)
+                    Briefings.scheduleEvening(ctx)
+                    DayRollover.schedule(ctx, force = true)
+                    scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
+                }
+                pickingBriefing = null
             },
-            dismissButton = { TextButton(onClick = { pickingBriefing = null }, shapes = ButtonDefaults.shapes()) { Text("Cancel") } },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
     }
 
@@ -263,7 +303,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Floating bubble",
             about = "A small pill over every app with your top to-do, or the countdown while a timer runs. Tap it for your list; drag it anywhere, or push it off the side to tuck it into the edge. Long-press to 1-tap Anchor.",
             checked = bubble,
-            shape = segmentShape(0, 5),
+            shape = segmentShape(0, 6),
         ) {
             bubble = it
             if (it) FloatingGoals.enable(ctx) else FloatingGoals.disable(ctx)
@@ -273,7 +313,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Nudge tucked bubble",
             about = "Briefly flashes the tucked edge tab red every few minutes while you still have open to-dos.",
             checked = bubbleNudge,
-            shape = segmentShape(1, 5),
+            shape = segmentShape(1, 6),
         ) {
             bubbleNudge = it
             AppPrefs.setBubbleNudge(ctx, it)
@@ -283,7 +323,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Your list in notifications",
             about = "Shows your list on the lock screen and lets you add a to-do from the notification shade.",
             checked = goalsNotification,
-            shape = segmentShape(2, 5),
+            shape = segmentShape(2, 6),
         ) {
             goalsNotification = it
             AppPrefs.setGoalsNotification(ctx, it)
@@ -297,7 +337,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                 else -> "Needs Usage Access (100% local) to capture your current app and stop chain-hop drift. On Android 15+ sideloads, allow restricted settings in App info first if greyed out."
             },
             checked = antiDriftOn,
-            shape = segmentShape(3, 5),
+            shape = segmentShape(3, 6),
         ) { on ->
             if (on) {
                 AppPrefs.setAntiDrift(ctx, true)
@@ -313,8 +353,32 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "New to-dos at top",
             about = "On: new Today to-dos land at #1 on the bubble and widget. Off: new ones append at the bottom.",
             checked = newTodoAtTop,
-            shape = segmentShape(4, 5),
+            shape = segmentShape(4, 6),
         ) { AppPrefs.setNewTodoAtTop(ctx, it) }
+        Spacer(Modifier.height(2.dp))
+        Surface(shape = segmentShape(5, 6), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Row(
+                Modifier
+                    .clickable { pickingSnooze = true }
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Start in / snooze", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "Default delay for Focus “Start in”, reminder snooze, and snoozing pinned pills.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    shortDuration(snoozeMins),
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        }
         Spacer(Modifier.height(16.dp))
         Text(
             "Calendar & briefings",

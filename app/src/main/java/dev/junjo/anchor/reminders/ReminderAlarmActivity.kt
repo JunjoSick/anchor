@@ -40,6 +40,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
@@ -78,6 +79,7 @@ class ReminderAlarmActivity : ComponentActivity() {
         }
 
         enableEdgeToEdge()
+        val defaultSnooze = AppPrefs.snoozeMinutes(this)
         setContent {
             AnchorTheme {
                 val ringing by Reminders.ringing.collectAsStateWithLifecycle()
@@ -87,6 +89,7 @@ class ReminderAlarmActivity : ComponentActivity() {
                     text = reminder.text,
                     about = if (goal != null) "Added to the top of your list" else reminder.daysText,
                     dismissLabel = if (goal != null) "Got it · On my list" else "OK",
+                    defaultSnoozeMinutes = defaultSnooze,
                     onDismiss = { send(Reminders.ACTION_DISMISS) },
                     onSnoozeMinutes = { mins ->
                         send(Reminders.ACTION_SNOOZE) { putExtra(Reminders.EXTRA_SNOOZE_MINUTES, mins) }
@@ -106,6 +109,7 @@ private fun ReminderAlarmScreen(
     text: String,
     about: String,
     dismissLabel: String,
+    defaultSnoozeMinutes: Int,
     onDismiss: () -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
     onSnoozeAt: (Long) -> Unit,
@@ -117,7 +121,7 @@ private fun ReminderAlarmScreen(
 
     if (pickingSnooze) {
         RemindWhenDialog(
-            initialMinutes = Reminders.SNOOZE_MINUTES,
+            initialMinutes = defaultSnoozeMinutes,
             initialHour = null,
             initialMinute = 0,
             defaultToClock = false,
@@ -155,7 +159,7 @@ private fun ReminderAlarmScreen(
                 color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.78f),
                 modifier = Modifier.padding(bottom = 8.dp),
             )
-            val presets = Reminders.SNOOZE_PRESETS
+            val presets = Reminders.snoozePresets(defaultSnoozeMinutes)
             val count = presets.size + 1
             Row(
                 Modifier.fillMaxWidth(),

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
+import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
@@ -19,6 +20,7 @@ import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.data.allOpen
 import dev.junjo.anchor.notify.Notifications
 import dev.junjo.anchor.overlay.FloatingGoals
+import dev.junjo.anchor.ui.shortDuration
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,7 +40,7 @@ import java.time.temporal.ChronoUnit
  * A reminder is either a normal notification, or an alarm that rings and fills the screen
  * until it's answered, for the things that can't be missed.
  */
-/** Active visual follow-up nudge for a fired reminder whose to-do is still open. */
+/** Active non-tuckable pill state for a fired pinned routine or overdue nagging reminder. */
 data class ActiveReminderNudge(
     val reminderId: String,
     val todoId: String,
@@ -46,6 +48,7 @@ data class ActiveReminderNudge(
     val count: Int,
     val sinceMs: Long,
     val flashPending: Boolean = false,
+    val pinned: Boolean = false,
 )
 
 object Reminders {
@@ -64,6 +67,15 @@ object Reminders {
     val SNOOZE_PRESETS = listOf(10, 30, 60)
     val NUDGE_PRESETS = listOf(0, 15, 30, 60)
     const val MAX_NUDGES = 4
+
+    /** Builds 3 ascending snooze preset buttons anchored at the user's cross-app default. */
+    fun snoozePresets(defaultMinutes: Int): List<Int> {
+        val d = defaultMinutes.coerceAtLeast(1)
+        val candidates = listOf(15, 30, 60, 120)
+        val larger = candidates.filter { it >= (d * 2).coerceAtLeast(15) }.take(2)
+        val smaller = candidates.filter { it < d }.takeLast(2 - larger.size)
+        return (smaller + d + larger).distinct().sorted()
+    }
 
     /** Like a clock app, an alarm stops ringing after a while if nobody is there to hear it. */
     private const val RING_FOR_MS = 5 * 60_000L
@@ -94,6 +106,9 @@ object Reminders {
             answered(ctx, r.id)
             cancelNudgeForReminder(ctx, r.id)
             return
+        }
+        if (!r.addAsGoal || (!r.pinPill && r.nudgeMinutes <= 0)) {
+            cancelNudgeForReminder(ctx, r.id)
         }
         val at = next(r) ?: return
         scheduleAlarm(ctx, am, r.alarm, at, pi)
@@ -152,7 +167,8 @@ object Reminders {
                 val r = ReminderStore.find(id)
                 if (r == null || r.deleted || !r.enabled) return
                 val explicitAt = intent.getLongExtra(EXTRA_SNOOZE_AT, 0L)
-                val mins = intent.getIntExtra(EXTRA_SNOOZE_MINUTES, SNOOZE_MINUTES).coerceAtLeast(1)
+                val defaultSnooze = AppPrefs.snoozeMinutes(ctx)
+                val mins = intent.getIntExtra(EXTRA_SNOOZE_MINUTES, defaultSnooze).coerceAtLeast(1)
                 val now = System.currentTimeMillis()
                 val at = if (explicitAt > now) explicitAt else now + mins * 60_000L
                 saveSnooze(ctx, id, at, goalId)
@@ -162,8 +178,17 @@ object Reminders {
                 // Silences the alarm/notification while keeping the newly added to-do active on the list.
                 answered(ctx, id)
                 val r = ReminderStore.find(id)
-                if (r != null && !r.deleted && r.enabled && r.addAsGoal && r.nudgeMinutes > 0 && !goalId.isNullOrBlank()) {
-                    armNudge(ctx, r, goalId, count = 0)
+                if (r != null && !r.deleted && r.enabled && r.addAsGoal && !goalId.isNullOrBlank()) {
+                    val todo = TodoStore.find(goalId)
+                    if (todo != null && todo.isActive && !todo.later) {
+                        if (r.pinPill) {
+                            activatePill(ctx, r.id, todo, count = 0, pinned = true, flash = false)
+                            if (r.nudgeMinutes > 0) armNudge(ctx, r, goalId, count = 0)
+                            else savePinnedOnly(ctx, r.id, goalId, count = 0)
+                        } else if (r.nudgeMinutes > 0) {
+                            armNudge(ctx, r, goalId, count = 0)
+                        }
+                    }
                 }
             }
             ACTION_DONE -> {
@@ -257,9 +282,16 @@ object Reminders {
         // The to-do may have been ticked off during a snooze; then there is nothing left to remind.
         if (snoozed && todoId != null && TodoStore.find(todoId)?.isActive == false) return
 
-        // Arm the first non-waking visual nudge cycle if opted-in on this reminder.
-        if (r.addAsGoal && r.nudgeMinutes > 0 && todoId != null) {
-            armNudge(ctx, r, todoId, count = 0)
+        // Pin the non-tuckable pill immediately when opted in, and/or arm visual follow-up nudges.
+        if (r.addAsGoal && todoId != null) {
+            val todo = TodoStore.find(todoId)
+            if (r.pinPill && todo != null && todo.isActive && !todo.later) {
+                activatePill(ctx, r.id, todo, count = 0, pinned = true, flash = true)
+                if (r.nudgeMinutes > 0) armNudge(ctx, r, todoId, count = 0)
+                else savePinnedOnly(ctx, r.id, todoId, count = 0)
+            } else if (r.nudgeMinutes > 0) {
+                armNudge(ctx, r, todoId, count = 0)
+            }
         }
 
         post(ctx, r, todoId, loud = r.alarm)
@@ -275,6 +307,7 @@ object Reminders {
 
     /** [loud]: rings on repeat and fills the screen. Otherwise a normal (or, once silenced, quiet) notification. */
     private fun post(ctx: Context, r: Reminder, goal: String?, loud: Boolean) {
+        val snoozeMins = AppPrefs.snoozeMinutes(ctx)
         val builder = NotificationCompat.Builder(ctx, if (r.alarm) Notifications.CH_REMINDER_ALARM else Notifications.CH_REMINDER)
             .setSmallIcon(R.drawable.ic_bell)
             .setContentTitle(r.text)
@@ -283,7 +316,7 @@ object Reminders {
             .setPriority(if (r.alarm) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(R.drawable.ic_check, if (goal != null) "Got it" else "OK", broadcast(ctx, ACTION_DISMISS, r.id, goal))
-            .addAction(R.drawable.ic_timer, "Snooze $SNOOZE_MINUTES min", broadcast(ctx, ACTION_SNOOZE, r.id, goal))
+            .addAction(R.drawable.ic_timer, "Snooze ${shortDuration(snoozeMins)}", broadcast(ctx, ACTION_SNOOZE, r.id, goal))
 
         if (r.alarm) {
             val page = PendingIntent.getActivity(
@@ -320,19 +353,53 @@ object Reminders {
         }
     }
 
-    // --- Visual follow-up nudges while a reminder's to-do stays open (non-waking RTC, max 4×) ---
+    // --- Non-tuckable pinned pills & visual follow-up nudges (non-waking RTC, 0 Doze wakeups) ---
+
+    private const val MODE_NUDGE = "NUDGE"
+    private const val MODE_PIN = "PIN"
+    private const val MODE_SNOOZE = "SNOOZE"
 
     private fun nudgePrefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences("reminder_nudges", Context.MODE_PRIVATE)
 
+    private fun savePinnedOnly(ctx: Context, reminderId: String, todoId: String, count: Int) {
+        nudgePrefs(ctx).edit { putString(reminderId, "0|$todoId|$count|$MODE_PIN") }
+        ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, reminderId, null))
+    }
+
     private fun armNudge(ctx: Context, r: Reminder, todoId: String, count: Int) {
         if (r.nudgeMinutes <= 0 || count >= MAX_NUDGES) {
-            clearStoredNudge(ctx, r.id)
+            if (r.pinPill) savePinnedOnly(ctx, r.id, todoId, count)
+            else clearStoredNudge(ctx, r.id)
             return
         }
         val at = System.currentTimeMillis() + r.nudgeMinutes * 60_000L
-        nudgePrefs(ctx).edit { putString(r.id, "$at|$todoId|$count") }
+        nudgePrefs(ctx).edit { putString(r.id, "$at|$todoId|$count|$MODE_NUDGE") }
         scheduleNonWakingExact(ctx.getSystemService(AlarmManager::class.java), at, broadcast(ctx, ACTION_NUDGE, r.id, todoId))
+    }
+
+    private fun activatePill(
+        ctx: Context,
+        reminderId: String,
+        todo: Todo,
+        count: Int,
+        pinned: Boolean,
+        flash: Boolean,
+    ) {
+        if (!FloatingGoals.isOn(ctx)) return
+        val label = todo.displayText(revealed = false)
+        val isInteractive = ctx.getSystemService(PowerManager::class.java)?.isInteractive ?: true
+        _activeNudge.value = ActiveReminderNudge(
+            reminderId = reminderId,
+            todoId = todo.id,
+            label = label,
+            count = count,
+            sinceMs = todo.firedAt ?: todo.createdAt,
+            flashPending = flash && !isInteractive,
+            pinned = pinned,
+        )
+        if (flash && isInteractive) _nudgeFlashSerial.update { it + 1 }
+        FloatingGoals.sync(ctx)
     }
 
     private fun onNudgeFired(ctx: Context, reminderId: String, intentGoalId: String?) {
@@ -340,29 +407,21 @@ object Reminders {
         val parts = raw?.split("|")
         val storedTodoId = parts?.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: intentGoalId
         val prevCount = parts?.getOrNull(2)?.toIntOrNull() ?: 0
+        val mode = parts?.getOrNull(3)?.takeIf { it.isNotEmpty() } ?: MODE_NUDGE
         val r = ReminderStore.find(reminderId)
         val todo = storedTodoId?.let { TodoStore.find(it) }
-        if (r == null || r.deleted || !r.enabled || r.nudgeMinutes <= 0 || todo == null || !todo.isActive) {
+        if (r == null || r.deleted || !r.enabled || !r.addAsGoal || (!r.pinPill && r.nudgeMinutes <= 0) || todo == null || !todo.isActive || todo.later) {
             cancelNudgeForReminder(ctx, reminderId)
             return
         }
-        val nextCount = prevCount + 1
+        val fromSnooze = mode == MODE_SNOOZE
+        val nextCount = if (fromSnooze) prevCount else prevCount + 1
         TodoStore.putFirst(todo.id)
         val fresh = TodoStore.find(todo.id) ?: todo
         val label = fresh.displayText(revealed = false)
-        val isInteractive = ctx.getSystemService(PowerManager::class.java)?.isInteractive ?: true
 
         if (FloatingGoals.isOn(ctx)) {
-            _activeNudge.value = ActiveReminderNudge(
-                reminderId = reminderId,
-                todoId = fresh.id,
-                label = label,
-                count = nextCount,
-                sinceMs = fresh.firedAt ?: fresh.createdAt,
-                flashPending = !isInteractive,
-            )
-            if (isInteractive) _nudgeFlashSerial.update { it + 1 }
-            FloatingGoals.sync(ctx)
+            activatePill(ctx, reminderId, fresh, count = nextCount, pinned = r.pinPill, flash = true)
         } else {
             val quiet = NotificationCompat.Builder(ctx, Notifications.CH_REMINDER)
                 .setSmallIcon(R.drawable.ic_bell)
@@ -377,8 +436,10 @@ object Reminders {
             Notifications.post(ctx, notificationId(reminderId), quiet)
         }
 
-        if (nextCount < MAX_NUDGES) {
+        if (r.nudgeMinutes > 0 && nextCount < MAX_NUDGES) {
             armNudge(ctx, r, fresh.id, nextCount)
+        } else if (r.pinPill) {
+            savePinnedOnly(ctx, reminderId, fresh.id, nextCount)
         } else {
             clearStoredNudge(ctx, reminderId)
         }
@@ -393,12 +454,41 @@ object Reminders {
         }
     }
 
-    /** Escape hatch ("Later" inside ExpandedList): lets the user re-tuck the pill until the next cycle. */
-    fun acknowledgeNudgeForNow() {
+    /**
+     * Temporarily hides/unpins the active pill for [minutes] (non-waking RTC), then pops it back
+     * non-tuckable with a flash unless the to-do was ticked off in the meantime.
+     */
+    fun snoozeActiveNudge(ctx: Context, minutes: Int): ActiveReminderNudge? {
+        val cur = _activeNudge.value ?: return null
         _activeNudge.value = null
+        val mins = minutes.coerceAtLeast(1)
+        val at = System.currentTimeMillis() + mins * 60_000L
+        nudgePrefs(ctx).edit { putString(cur.reminderId, "$at|${cur.todoId}|${cur.count}|$MODE_SNOOZE") }
+        scheduleNonWakingExact(
+            ctx.getSystemService(AlarmManager::class.java),
+            at,
+            broadcast(ctx, ACTION_NUDGE, cur.reminderId, cur.todoId),
+        )
+        return cur
     }
 
-    /** Cancels any armed/active follow-up nudge immediately when its to-do is ticked Done or deleted. */
+    /** Lossless 1-tap Undo for [snoozeActiveNudge]. */
+    fun restoreSnoozedNudge(ctx: Context, prev: ActiveReminderNudge) {
+        val r = ReminderStore.find(prev.reminderId) ?: return
+        val todo = TodoStore.find(prev.todoId) ?: return
+        if (!todo.isActive || todo.later || r.deleted || !r.enabled) return
+        activatePill(ctx, r.id, todo, count = prev.count, pinned = r.pinPill || prev.pinned, flash = false)
+        if (r.nudgeMinutes > 0 && prev.count < MAX_NUDGES) {
+            armNudge(ctx, r, todo.id, prev.count)
+        } else if (r.pinPill) {
+            savePinnedOnly(ctx, r.id, todo.id, prev.count)
+        } else {
+            clearStoredNudge(ctx, r.id)
+            ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, r.id, null))
+        }
+    }
+
+    /** Cancels any armed/active pill or follow-up nudge immediately when its to-do is ticked Done, deleted, or moved to Whenever. */
     fun cancelNudgeForTodo(ctx: Context, todoId: String) {
         val prefs = nudgePrefs(ctx)
         val matching = prefs.all.entries.mapNotNull { (remId, value) ->
@@ -406,20 +496,45 @@ object Reminders {
             if (storedTodo == todoId) remId else null
         }
         matching.forEach { cancelNudgeForReminder(ctx, it) }
-        if (_activeNudge.value?.todoId == todoId) _activeNudge.value = null
+        if (_activeNudge.value?.todoId == todoId) {
+            _activeNudge.value = null
+            promoteNextPinned(ctx)
+        }
     }
 
     private fun cancelNudgeForReminder(ctx: Context, reminderId: String) {
         clearStoredNudge(ctx, reminderId)
         ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, reminderId, null))
-        if (_activeNudge.value?.reminderId == reminderId) _activeNudge.value = null
+        if (_activeNudge.value?.reminderId == reminderId) {
+            _activeNudge.value = null
+            promoteNextPinned(ctx)
+        }
+    }
+
+    /** If another pinned routine is still open and not snoozed, surface it next on the pill. */
+    private fun promoteNextPinned(ctx: Context) {
+        if (_activeNudge.value != null || !FloatingGoals.isOn(ctx)) return
+        val entries = nudgePrefs(ctx).all
+        for ((remId, raw) in entries) {
+            val parts = (raw as? String)?.split("|") ?: continue
+            val todoId = parts.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: continue
+            val count = parts.getOrNull(2)?.toIntOrNull() ?: 0
+            val mode = parts.getOrNull(3)?.takeIf { it.isNotEmpty() } ?: MODE_NUDGE
+            if (mode == MODE_SNOOZE) continue
+            val r = ReminderStore.find(remId) ?: continue
+            val todo = TodoStore.find(todoId) ?: continue
+            if (!r.deleted && r.enabled && r.addAsGoal && r.pinPill && todo.isActive && !todo.later) {
+                activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
+                return
+            }
+        }
     }
 
     private fun clearStoredNudge(ctx: Context, reminderId: String) {
         nudgePrefs(ctx).edit { remove(reminderId) }
     }
 
-    /** Restores pending nudges after reboot or fires any overdue non-waking nudge when the user wakes the phone. */
+    /** Restores pinned pills & pending nudges/snoozes after reboot or fires any overdue non-waking alarm on wake. */
     fun restoreNudges(ctx: Context, fireOverdue: Boolean = false) {
         val prefs = nudgePrefs(ctx)
         val entries = prefs.all
@@ -433,15 +548,43 @@ object Reminders {
             val at = parts?.getOrNull(0)?.toLongOrNull()
             val todoId = parts?.getOrNull(1)?.takeIf { it.isNotEmpty() }
             val count = parts?.getOrNull(2)?.toIntOrNull() ?: 0
+            val mode = parts?.getOrNull(3)?.takeIf { it.isNotEmpty() } ?: MODE_NUDGE
             val r = ReminderStore.find(remId)
             val todo = todoId?.let { TodoStore.find(it) }
-            if (at == null || todoId == null || count >= MAX_NUDGES || r == null || r.deleted || !r.enabled || r.nudgeMinutes <= 0 || todo == null || !todo.isActive) {
-                drop += remId
-            } else if (at <= now) {
-                if (fireOverdue) overdue += remId to todoId
-                else scheduleNonWakingExact(am, now + 5_000L, broadcast(ctx, ACTION_NUDGE, remId, todoId))
-            } else {
-                scheduleNonWakingExact(am, at, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+            val validTarget = r != null && !r.deleted && r.enabled && r.addAsGoal && todo != null && todo.isActive && !todo.later
+            when {
+                at == null || todoId == null || !validTarget -> drop += remId
+                mode == MODE_PIN -> {
+                    if (!r.pinPill) drop += remId
+                    else if (_activeNudge.value == null) activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
+                }
+                mode == MODE_SNOOZE -> {
+                    if (!r.pinPill && r.nudgeMinutes <= 0) drop += remId
+                    else if (at <= now) {
+                        if (fireOverdue) overdue += remId to todoId
+                        else scheduleNonWakingExact(am, now + 5_000L, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+                    } else {
+                        scheduleNonWakingExact(am, at, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+                    }
+                }
+                else -> {
+                    if (r.nudgeMinutes <= 0 || count >= MAX_NUDGES) {
+                        if (r.pinPill) {
+                            savePinnedOnly(ctx, remId, todoId, count)
+                            if (_activeNudge.value == null) activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
+                        } else drop += remId
+                    } else {
+                        if (r.pinPill && _activeNudge.value == null) {
+                            activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
+                        }
+                        if (at <= now) {
+                            if (fireOverdue) overdue += remId to todoId
+                            else scheduleNonWakingExact(am, now + 5_000L, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+                        } else {
+                            scheduleNonWakingExact(am, at, broadcast(ctx, ACTION_NUDGE, remId, todoId))
+                        }
+                    }
+                }
             }
         }
         if (drop.isNotEmpty()) prefs.edit { drop.forEach { remove(it) } }

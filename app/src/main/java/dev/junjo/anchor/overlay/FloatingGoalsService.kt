@@ -804,9 +804,15 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                         gestures = BubbleGestures(::dragStart, ::dragMove, ::dragEnd),
                         onUntuck = ::untuck,
                         onTuck = { tuck(if (leftX() + width() / 2 > screenWidth() / 2) Dock.RIGHT else Dock.LEFT) },
-                        onNudgeLater = {
-                            Reminders.acknowledgeNudgeForNow()
+                        onNudgeSnooze = {
+                            val mins = AppPrefs.snoozeMinutes(this@FloatingGoalsService)
+                            val prev = Reminders.snoozeActiveNudge(this@FloatingGoalsService, mins)
                             showList(false)
+                            if (prev != null) {
+                                showBubbleToast("Snoozed ${compactMinutes(mins)}") {
+                                    Reminders.restoreSnoozedNudge(this@FloatingGoalsService, prev)
+                                }
+                            }
                         },
                         onFocus = { todo ->
                             showList(false)
@@ -1147,7 +1153,7 @@ private fun Bubble(
     gestures: BubbleGestures,
     onUntuck: () -> Unit,
     onTuck: () -> Unit,
-    onNudgeLater: () -> Unit,
+    onNudgeSnooze: () -> Unit,
     onFocus: (Todo) -> Unit,
     onAdd: (QuickAddActivity.Kind) -> Unit,
     onQuickAnchor: () -> Unit,
@@ -1170,6 +1176,7 @@ private fun Bubble(
     val nudgeFlash by Reminders.nudgeFlashSerial.collectAsState()
     val tomorrowPending by Briefings.tomorrowPending.collectAsState()
     val nudge by AppPrefs.bubbleNudgeFlow.collectAsState()
+    val snoozeMinutes by AppPrefs.snoozeMinutesFlow.collectAsState()
     val active = todos.active()
     val whenever = todos.whenever()
     val anchorUrgent = anchor.isActive && anchor.phase != AnchorPhase.ON_APP
@@ -1298,6 +1305,7 @@ private fun Bubble(
                 timer = timer,
                 maxHeight = maxListHeight,
                 nudgeActive = reminderNudge != null,
+                snoozeMinutes = snoozeMinutes,
                 revealedIds = revealedIds,
                 bubbleToast = bubbleToast,
                 drag = Modifier.bubbleDrag(gestures),
@@ -1308,7 +1316,7 @@ private fun Bubble(
                 onAdd = onAdd,
                 onQuickAnchor = onQuickAnchor,
                 onOpenApp = onOpenApp,
-                onTuck = if (reminderNudge != null) onNudgeLater else onTuck,
+                onTuck = if (reminderNudge != null) onNudgeSnooze else onTuck,
             )
         }
         else -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1549,6 +1557,12 @@ private fun Pill(active: List<Todo>, timer: FocusTimer.State, touch: Modifier) {
     }
 }
 
+private fun compactMinutes(minutes: Int): String = when {
+    minutes < 60 -> "${minutes}m"
+    minutes % 60 == 0 -> "${minutes / 60}h"
+    else -> "${minutes / 60}h${minutes % 60}m"
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun ExpandedList(
@@ -1557,6 +1571,7 @@ private fun ExpandedList(
     timer: FocusTimer.State,
     maxHeight: Dp,
     nudgeActive: Boolean,
+    snoozeMinutes: Int,
     revealedIds: Set<String>,
     bubbleToast: BubbleToast?,
     drag: Modifier,
@@ -1633,9 +1648,19 @@ private fun ExpandedList(
                 }
                 TextButton(
                     onClick = onTuck,
-                    contentPadding = PaddingValues(horizontal = 8.dp),
+                    contentPadding = PaddingValues(horizontal = if (nudgeActive) 6.dp else 8.dp),
                     shapes = ButtonDefaults.shapes(),
-                ) { Text(if (nudgeActive) "Later" else "Tuck") }
+                ) {
+                    if (nudgeActive) {
+                        Text(
+                            "Snooze ${compactMinutes(snoozeMinutes)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            maxLines = 1,
+                        )
+                    } else {
+                        Text("Tuck")
+                    }
+                }
             }
 
             // Middle content scrolls when the viewport is short (e.g. landscape), keeping the

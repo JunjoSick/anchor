@@ -14,6 +14,7 @@ object AppPrefs {
     private const val SETUP_HIDDEN = "setup_hidden"
     private const val FOCUS_MINUTES = "focus_minutes"
     private const val READY_MINUTES = "ready_minutes"
+    private const val SNOOZE_MINUTES = "snooze_minutes"
     private const val BUBBLE_NUDGE = "bubble_nudge"
     private const val ANTI_DRIFT = "anti_drift"
     private const val NEW_TODO_AT_TOP = "new_todo_at_top"
@@ -36,6 +37,9 @@ object AppPrefs {
     private val _hiddenCalendars = MutableStateFlow<Set<Long>>(emptySet())
     val hiddenCalendarsFlow: StateFlow<Set<Long>> = _hiddenCalendars.asStateFlow()
 
+    private val _snoozeMinutes = MutableStateFlow(10)
+    val snoozeMinutesFlow: StateFlow<Int> = _snoozeMinutes.asStateFlow()
+
     fun init(ctx: Context) {
         val p = prefs(ctx)
         _bubbleNudge.value = p.getBoolean(BUBBLE_NUDGE, false)
@@ -43,12 +47,15 @@ object AppPrefs {
         _newTodoAtTop.value = p.getBoolean(NEW_TODO_AT_TOP, false)
         _hiddenCalendars.value = p.getStringSet(HIDDEN_CALENDAR_IDS, emptySet())
             ?.mapNotNull { it.toLongOrNull() }?.toSet().orEmpty()
+        val savedDelay = if (p.contains(SNOOZE_MINUTES)) p.getInt(SNOOZE_MINUTES, 10) else p.getInt(READY_MINUTES, 10)
+        _snoozeMinutes.value = savedDelay.coerceIn(1, 240)
     }
 
     /** Quick picks in the focus sheet, in minutes; "Other…" covers the rest. */
     val FOCUS_PRESETS = listOf(5, 15, 25, 45)
     val FOCUS_RANGE = 1..(23 * 60 + 59)
-    val READY_CHOICES = listOf(2, 5, 10)
+    val READY_CHOICES = listOf(2, 5, 10, 15, 30)
+    val SNOOZE_PRESETS = listOf(5, 10, 15, 30)
 
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences("settings", Context.MODE_PRIVATE)
@@ -90,9 +97,25 @@ object AppPrefs {
     fun focusMinutes(ctx: Context) = prefs(ctx).getInt(FOCUS_MINUTES, 25)
     fun setFocusMinutes(ctx: Context, minutes: Int) = prefs(ctx).edit { putInt(FOCUS_MINUTES, minutes) }
 
-    /** The "get ready" countdown before a focus block. */
-    fun readyMinutes(ctx: Context) = prefs(ctx).getInt(READY_MINUTES, 5)
-    fun setReadyMinutes(ctx: Context, minutes: Int) = prefs(ctx).edit { putInt(READY_MINUTES, minutes) }
+    /** Shared cross-app default for Focus "Start in", reminder snooze, and snoozing pinned pills. */
+    fun snoozeMinutes(ctx: Context): Int {
+        val p = prefs(ctx)
+        val raw = if (p.contains(SNOOZE_MINUTES)) p.getInt(SNOOZE_MINUTES, 10) else p.getInt(READY_MINUTES, 10)
+        return raw.coerceIn(1, 240)
+    }
+
+    fun setSnoozeMinutes(ctx: Context, minutes: Int) {
+        val clamped = minutes.coerceIn(1, 240)
+        prefs(ctx).edit {
+            putInt(SNOOZE_MINUTES, clamped)
+            putInt(READY_MINUTES, clamped)
+        }
+        _snoozeMinutes.value = clamped
+    }
+
+    /** The "get ready" countdown before a focus block (kept in sync with [snoozeMinutes]). */
+    fun readyMinutes(ctx: Context) = snoozeMinutes(ctx)
+    fun setReadyMinutes(ctx: Context, minutes: Int) = setSnoozeMinutes(ctx, minutes)
 
     fun setupHidden(ctx: Context) = prefs(ctx).getBoolean(SETUP_HIDDEN, false)
     fun setSetupHidden(ctx: Context, hidden: Boolean) = prefs(ctx).edit { putBoolean(SETUP_HIDDEN, hidden) }

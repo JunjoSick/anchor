@@ -1,6 +1,10 @@
 package dev.junjo.anchor.ui
 
 import android.text.format.DateFormat
+import android.view.HapticFeedbackConstants
+import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +23,8 @@ import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
@@ -27,17 +33,28 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimeInput
 import androidx.compose.material3.TimePicker
+import androidx.compose.material3.TimePickerSelectionMode
+import androidx.compose.material3.TimePickerState
 import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -146,6 +163,144 @@ fun DurationDialog(
 }
 
 /**
+ * Renders either the circular clock dial ([TimePicker]) or compact numeric keyboard boxes
+ * ([TimeInput]) backed by the same [TimePickerState]. Like Google Clock, tapping directly on
+ * the `HH : MM` display boxes switches straight into keyboard input and focuses the tapped
+ * hour or minute box so the numeric keypad opens in one tap.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AdaptiveTimePicker(
+    state: TimePickerState,
+    keyboardMode: Boolean,
+    onKeyboardModeChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val inputFocus = remember { FocusRequester() }
+    var focusTarget by remember { mutableStateOf<TimePickerSelectionMode?>(null) }
+
+    LaunchedEffect(keyboardMode) {
+        if (keyboardMode) {
+            val target = focusTarget ?: TimePickerSelectionMode.Hour
+            focusTarget = null
+            // Let TimeInput finish its first layout pass before focusing the box + popping numpad.
+            withFrameNanos { }
+            runCatching {
+                inputFocus.requestFocus()
+                if (target == TimePickerSelectionMode.Minute) {
+                    focusManager.moveFocus(FocusDirection.Next)
+                }
+            }
+        }
+    }
+
+    Box(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        if (keyboardMode) {
+            Box(Modifier.focusRequester(inputFocus).focusGroup()) {
+                TimeInput(state = state)
+            }
+        } else {
+            // Tight wrapper around TimePicker so coordinates match the top HH : MM display
+            // (80dp tall; dial sits below a 36dp gap, AM/PM pill sits in the trailing 64dp in 12h mode).
+            Box(
+                Modifier.pointerInput(state.is24hour) {
+                    val displayHeightPx = 84.dp.toPx()
+                    val amPmWidthPx = if (state.is24hour) 0f else 64.dp.toPx()
+                    val slop = viewConfiguration.touchSlop
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val numbersWidth = (size.width - amPmWidthPx).coerceAtLeast(1f)
+                        val inTimeBoxes = down.position.y <= displayHeightPx && down.position.x < numbersWidth
+                        if (!inTimeBoxes) return@awaitEachGesture
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) {
+                                if (!moved) {
+                                    change.consume()
+                                    val tappedMinute = down.position.x > numbersWidth / 2f
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    focusTarget = if (tappedMinute) TimePickerSelectionMode.Minute else TimePickerSelectionMode.Hour
+                                    onKeyboardModeChange(true)
+                                }
+                                break
+                            }
+                            if ((change.position - down.position).getDistance() > slop) {
+                                moved = true
+                            }
+                        }
+                    }
+                },
+            ) {
+                TimePicker(state = state)
+            }
+        }
+    }
+}
+
+/** 1-tap toggle between circular clock dial and numeric keyboard input. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun TimePickerModeToggle(
+    keyboardMode: Boolean,
+    onToggle: () -> Unit,
+) {
+    IconButton(onClick = onToggle, shapes = IconButtonDefaults.shapes()) {
+        Icon(
+            painterResource(if (keyboardMode) R.drawable.ic_schedule else R.drawable.ic_keyboard),
+            contentDescription = if (keyboardMode) "Switch to clock dial" else "Type time with keyboard",
+        )
+    }
+}
+
+/**
+ * Shared clock-time picker dialog: starts on the clock dial; tap directly on the `HH : MM` time
+ * (or the keyboard icon) to type with the numeric keypad, and tap the clock icon to return.
+ */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun ClockTimeDialog(
+    title: String,
+    state: TimePickerState,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+    confirmLabel: String = "Set",
+) {
+    var keyboardMode by rememberSaveable { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(title, modifier = Modifier.weight(1f))
+                TimePickerModeToggle(keyboardMode) { keyboardMode = !keyboardMode }
+            }
+        },
+        text = {
+            Column(
+                Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                AdaptiveTimePicker(
+                    state = state,
+                    keyboardMode = keyboardMode,
+                    onKeyboardModeChange = { keyboardMode = it },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm, shapes = ButtonDefaults.shapes()) { Text(confirmLabel) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
+        },
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+    )
+}
+
+/**
  * Picks when a one-off reminder should fire: either a clock time (today if still ahead, otherwise
  * tomorrow — e.g. "tomorrow 8:00") or a custom relative length ("in 45 min").
  */
@@ -162,6 +317,7 @@ fun RemindWhenDialog(
 ) {
     val ctx = LocalContext.current
     var byClock by rememberSaveable { mutableStateOf(defaultToClock) }
+    var keyboardMode by rememberSaveable { mutableStateOf(false) }
     val defaultClock = remember { LocalTime.now().plusHours(1).withMinute(0) }
     val clockState = rememberTimePickerState(
         initialHour = initialHour ?: defaultClock.hour,
@@ -177,7 +333,14 @@ fun RemindWhenDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Remind me") },
+        title = {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Remind me", modifier = Modifier.weight(1f))
+                if (byClock) {
+                    TimePickerModeToggle(keyboardMode) { keyboardMode = !keyboardMode }
+                }
+            }
+        },
         text = {
             Column(
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
@@ -198,7 +361,11 @@ fun RemindWhenDialog(
                 Spacer(Modifier.height(16.dp))
                 if (byClock) {
                     val preview = whenText(Reminder.nextOccurrence(clockState.hour, clockState.minute))
-                    TimePicker(state = clockState)
+                    AdaptiveTimePicker(
+                        state = clockState,
+                        keyboardMode = keyboardMode,
+                        onKeyboardModeChange = { keyboardMode = it },
+                    )
                     Text(
                         preview.replaceFirstChar { it.uppercase() },
                         style = MaterialTheme.typography.titleSmall,

@@ -55,6 +55,8 @@ data class Reminder(
     val onDemand: Boolean = false,
     /** Optional follow-up visual nudge interval in minutes while open (0 = off; 15 / 30 / 60). */
     val nudgeMinutes: Int = 0,
+    /** Keeps a non-tuckable pill on screen as soon as this reminder fires, until ticked off or snoozed. */
+    val pinPill: Boolean = false,
     /** Optional per-day time overrides (minutes since midnight 0..1439) for [days]-scheduled routines. */
     val dayTimes: Map<DayOfWeek, Int> = emptyMap(),
 ) {
@@ -137,6 +139,7 @@ data class Reminder(
         if (!steps.isNullOrBlank()) put("steps", steps)
         if (onDemand) put("onDemand", true)
         if (nudgeMinutes > 0) put("nudgeMinutes", nudgeMinutes)
+        if (pinPill) put("pinPill", true)
         if (dayTimes.isNotEmpty()) {
             put(
                 "dayTimes",
@@ -242,6 +245,7 @@ data class Reminder(
                 steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
                 onDemand = o.optBoolean("onDemand", false),
                 nudgeMinutes = o.optInt("nudgeMinutes", 0).coerceAtLeast(0),
+                pinPill = o.optBoolean("pinPill", false),
                 dayTimes = parsedDayTimes,
             )
         }

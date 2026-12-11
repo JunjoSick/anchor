@@ -21,7 +21,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,7 +41,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.material3.toShape
@@ -123,7 +121,8 @@ private fun ReminderRow(
         }
         val count = r.stepCount
         val withSteps = if (count > 0) "$base · $count ${if (count == 1) "step" else "steps"}" else base
-        if (r.addAsGoal && r.nudgeMinutes > 0 && !r.onDemand) "$withSteps · nudge ${shortDuration(r.nudgeMinutes)}" else withSteps
+        val withPin = if (r.addAsGoal && r.pinPill && !r.onDemand) "$withSteps · pinned" else withSteps
+        if (r.addAsGoal && r.nudgeMinutes > 0 && !r.onDemand) "$withPin · nudge ${shortDuration(r.nudgeMinutes)}" else withPin
     }
     Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
         Row(
@@ -203,7 +202,9 @@ fun ReminderSheet(
         mutableIntStateOf(initial?.takeIf { !it.once && !it.onDemand && !it.repeatsByInterval }?.days ?: Reminder.ALL_DAYS)
     }
     var addAsGoal by rememberSaveable { mutableStateOf(initial?.addAsGoal ?: true) }
+    var pinPill by rememberSaveable { mutableStateOf(initial?.pinPill ?: false) }
     var nudgeMinutes by rememberSaveable { mutableIntStateOf(initial?.nudgeMinutes ?: 0) }
+    var keyboardTimeInput by rememberSaveable { mutableStateOf(false) }
     // Per-day time overrides (only for DAYS mode): day -> minutes since midnight.
     var dayTimes by remember(initial?.id) { mutableStateOf(initial?.dayTimes.orEmpty()) }
     // When non-null, shows a compact TimePicker dialog for editing/creating an override time group.
@@ -301,6 +302,7 @@ fun ReminderSheet(
                 steps = cleanSteps,
                 onDemand = false,
                 nudgeMinutes = if (addAsGoal) nudgeMinutes else 0,
+                pinPill = if (addAsGoal) pinPill else false,
                 dayTimes = emptyMap(),
             )
         }
@@ -328,6 +330,7 @@ fun ReminderSheet(
             steps = cleanSteps,
             onDemand = false,
             nudgeMinutes = if (addAsGoal) nudgeMinutes else 0,
+            pinPill = if (addAsGoal) pinPill else false,
             dayTimes = normDayTimes,
         )
     }
@@ -340,34 +343,25 @@ fun ReminderSheet(
             initialMinute = initMins % 60,
             is24Hour = DateFormat.is24HourFormat(ctx),
         )
-        AlertDialog(
-            onDismissRequest = { editingOverride = null },
-            title = { Text(if (oldMins == null) "Other time" else "Change time") },
-            text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = overridePicker) } },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val pickedMins = overridePicker.hour * 60 + overridePicker.minute
-                        val next = dayTimes.toMutableMap()
-                        // Remove old group entries if editing an existing group.
-                        if (oldMins != null) {
-                            dayTimes.filterValues { it == oldMins }.keys.forEach { next.remove(it) }
-                        }
-                        DayOfWeek.entries.forEach { dow ->
-                            if (targetMask and (1 shl (dow.value - 1)) != 0) {
-                                if (pickedMins == baseMins) next.remove(dow) else next[dow] = pickedMins
-                            }
-                        }
-                        dayTimes = next
-                        editingOverride = null
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                ) { Text("Set") }
+        ClockTimeDialog(
+            title = if (oldMins == null) "Other time" else "Change time",
+            state = overridePicker,
+            onDismiss = { editingOverride = null },
+            onConfirm = {
+                val pickedMins = overridePicker.hour * 60 + overridePicker.minute
+                val next = dayTimes.toMutableMap()
+                // Remove old group entries if editing an existing group.
+                if (oldMins != null) {
+                    dayTimes.filterValues { it == oldMins }.keys.forEach { next.remove(it) }
+                }
+                DayOfWeek.entries.forEach { dow ->
+                    if (targetMask and (1 shl (dow.value - 1)) != 0) {
+                        if (pickedMins == baseMins) next.remove(dow) else next[dow] = pickedMins
+                    }
+                }
+                dayTimes = next
+                editingOverride = null
             },
-            dismissButton = {
-                TextButton(onClick = { editingOverride = null }, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         )
     }
 
@@ -457,8 +451,18 @@ fun ReminderSheet(
                     )
                 }
                 ScheduleMode.DAYS -> {
-                    Text("At", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = time) }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("At", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        TimePickerModeToggle(keyboardTimeInput) { keyboardTimeInput = !keyboardTimeInput }
+                    }
+                    AdaptiveTimePicker(
+                        state = time,
+                        keyboardMode = keyboardTimeInput,
+                        onKeyboardModeChange = { keyboardTimeInput = it },
+                    )
                     Text("Repeat on", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp, bottom = 8.dp))
                     DayPicker(days, onChange = { nextDays ->
                         days = nextDays
@@ -591,8 +595,18 @@ fun ReminderSheet(
                     Spacer(Modifier.height(16.dp))
                     Stepper("Every", everyDays, if (everyDays == 1) "day" else "days", 0..60) { everyDays = it }
                     Stepper("and", everyHours, if (everyHours == 1) "hour" else "hours", 0..23) { everyHours = it }
-                    Text("Starting at", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 16.dp, bottom = 8.dp))
-                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimePicker(state = time) }
+                    Row(
+                        Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Starting at", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        TimePickerModeToggle(keyboardTimeInput) { keyboardTimeInput = !keyboardTimeInput }
+                    }
+                    AdaptiveTimePicker(
+                        state = time,
+                        keyboardMode = keyboardTimeInput,
+                        onKeyboardModeChange = { keyboardTimeInput = it },
+                    )
                     if (canSave) {
                         Reminders.next(draft())?.let {
                             Text(
@@ -683,6 +697,21 @@ fun ReminderSheet(
                 }
 
                 if (addAsGoal) {
+                    Row(
+                        Modifier.fillMaxWidth().clickable { pinPill = !pinPill }.padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Pin pill until done", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Keeps a non-tuckable pill on screen as soon as it fires until you tick it off or snooze it.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(checked = pinPill, onCheckedChange = { pinPill = it })
+                    }
                     Text("Keep nudging until done", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 2.dp))
                     Text(
                         "Flashes the floating pill until you tick it off (silent, max 4×).",

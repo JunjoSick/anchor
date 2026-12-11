@@ -131,6 +131,7 @@ object TodoStore {
                 else it
             }
         }
+        if (later && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
     }
 
     /**

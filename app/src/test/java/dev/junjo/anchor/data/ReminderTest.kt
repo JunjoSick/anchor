@@ -67,6 +67,7 @@ class ReminderTest {
         // Files from v0.1 have no alarm or interval: a quiet reminder on set days.
         assertFalse(r.alarm)
         assertFalse(r.repeatsByInterval)
+        assertFalse(r.pinPill)
     }
 
     @Test fun pruneDropsOldOneOffsAndOldDeletedReminders() {
@@ -127,5 +128,17 @@ class ReminderTest {
         val decision = Reminders.resolveOccurrence(open, "meds", "Take meds", now = 100)
         assertTrue(decision is Reminders.Occurrence.Reuse)
         assertEquals("t1", (decision as Reminders.Occurrence.Reuse).todoId)
+    }
+
+    @Test fun pinPillRoundTripsAndSnoozePresetsAnchorAtDefault() {
+        val pinned = reminder(Reminder.ALL_DAYS).copy(pinPill = true)
+        assertTrue(Reminder.fromJson(JSONObject(pinned.toJson().toString())).pinPill)
+        assertFalse(reminder(Reminder.ALL_DAYS).toJson().has("pinPill"))
+
+        assertEquals(listOf(5, 15, 30), Reminders.snoozePresets(5))
+        assertEquals(listOf(10, 30, 60), Reminders.snoozePresets(10))
+        assertEquals(listOf(15, 30, 60), Reminders.snoozePresets(15))
+        assertEquals(listOf(30, 60, 120), Reminders.snoozePresets(30))
+        assertEquals(listOf(30, 60, 120), Reminders.snoozePresets(60))
     }
 }
