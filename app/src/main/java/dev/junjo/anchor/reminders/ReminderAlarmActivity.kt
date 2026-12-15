@@ -8,7 +8,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,9 +17,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
@@ -37,7 +38,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.AppPrefs
@@ -46,7 +46,7 @@ import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.ui.AnchorTheme
 import dev.junjo.anchor.ui.RemindWhenDialog
-import dev.junjo.anchor.ui.shortDuration
+import dev.junjo.anchor.durationText
 
 /**
  * Full-screen page for a reminder set to ring like an alarm, shown over the lock screen.
@@ -121,6 +121,7 @@ private fun ReminderAlarmScreen(
 
     if (pickingSnooze) {
         RemindWhenDialog(
+            title = "Snooze",
             initialMinutes = defaultSnoozeMinutes,
             initialHour = null,
             initialMinute = 0,
@@ -139,7 +140,7 @@ private fun ReminderAlarmScreen(
 
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.tertiaryContainer) {
         Column(
-            Modifier.safeDrawingPadding().padding(32.dp),
+            Modifier.safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -153,40 +154,28 @@ private fun ReminderAlarmScreen(
                 Text(dismissLabel, style = bigText)
             }
             Spacer(Modifier.height(16.dp))
-            Text(
-                "Snooze",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.78f),
-                modifier = Modifier.padding(bottom = 8.dp),
-            )
-            val presets = Reminders.snoozePresets(defaultSnoozeMinutes)
-            val count = presets.size + 1
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+            OutlinedButton(
+                onClick = { pickingSnooze = true },
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
             ) {
-                presets.forEachIndexed { i, mins ->
-                    val shapes = when (i) {
-                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                    }
+                Icon(painterResource(R.drawable.ic_schedule), null, modifier = Modifier.size(20.dp))
+                Text("Snooze until…", modifier = Modifier.padding(start = 8.dp))
+            }
+            FlowRow(
+                Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Reminders.snoozePresets(defaultSnoozeMinutes).forEach { mins ->
                     OutlinedButton(
                         onClick = { onSnoozeMinutes(mins) },
-                        shapes = ButtonDefaults.shapes(shape = shapes.shape, pressedShape = shapes.pressedShape),
-                        contentPadding = PaddingValues(horizontal = 6.dp),
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
                         modifier = Modifier.weight(1f).heightIn(min = 52.dp),
                     ) {
-                        Text("+${shortDuration(mins)}", maxLines = 1, overflow = TextOverflow.Clip)
+                        Text("+${durationText(mins)}")
                     }
-                }
-                val endShapes = ButtonGroupDefaults.connectedTrailingButtonShapes()
-                OutlinedButton(
-                    onClick = { pickingSnooze = true },
-                    shapes = ButtonDefaults.shapes(shape = endShapes.shape, pressedShape = endShapes.pressedShape),
-                    contentPadding = PaddingValues(horizontal = 6.dp),
-                    modifier = Modifier.weight(1f).heightIn(min = 52.dp),
-                ) {
-                    Icon(painterResource(R.drawable.ic_schedule), contentDescription = "Pick snooze time", modifier = Modifier.size(20.dp))
                 }
             }
         }

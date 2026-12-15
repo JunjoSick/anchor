@@ -40,7 +40,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -55,7 +54,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
@@ -133,12 +131,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.Instant
 import java.time.LocalDate
-import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 /** Past this many open to-dos, suggest trimming: working memory holds only a handful of things. */
 private const val SOFT_LIMIT = 5
@@ -1848,8 +1843,6 @@ private fun StillOnCard(
     }
 }
 
-private val HIDE_REMIND_PRESETS = listOf(10, 30, 60, 120)
-
 /**
  * "Remind me…" from a to-do: picks when it should come back and hides the to-do until then
  * (moving it down into Coming up) unless "Keep it on my list too" is switched on.
@@ -1861,32 +1854,12 @@ private fun HideAndRemindSheet(
     onDismiss: () -> Unit,
     onSaved: (reminder: Reminder, keepOnList: Boolean) -> Unit,
 ) {
-    var inMinutes by rememberSaveable { mutableIntStateOf(30) }
-    var atHour by rememberSaveable { mutableIntStateOf(-1) }
-    var atMinute by rememberSaveable { mutableIntStateOf(0) }
+    var reminderTime by rememberSaveable { mutableStateOf(ReminderTime()) }
     var alarm by rememberSaveable { mutableStateOf(true) }
     var keepOnList by rememberSaveable { mutableStateOf(false) }
-    var picking by rememberSaveable { mutableStateOf(false) }
-    val now = rememberNow(active = true, periodMs = 15_000L)
-
-    fun targetAt(base: Long = System.currentTimeMillis()): Long =
-        if (atHour >= 0) Reminder.nextOccurrence(atHour, atMinute, Instant.ofEpochMilli(base).atZone(ZoneId.systemDefault()))
-        else base + inMinutes * 60_000L
-
-    if (picking) {
-        RemindWhenDialog(
-            initialMinutes = inMinutes,
-            initialHour = atHour.takeIf { it >= 0 },
-            initialMinute = atMinute,
-            defaultToClock = atHour >= 0 || inMinutes in HIDE_REMIND_PRESETS,
-            onDismiss = { picking = false },
-            onPickClock = { h, m -> atHour = h; atMinute = m; picking = false },
-            onPickDuration = { m -> atHour = -1; inMinutes = m; picking = false },
-        )
-    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.padding(horizontal = 24.dp).navigationBarsPadding().padding(bottom = 16.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).navigationBarsPadding().padding(bottom = 16.dp)) {
             Text(
                 todo.displayText(revealed = false),
                 style = MaterialTheme.typography.titleLargeEmphasized,
@@ -1894,63 +1867,24 @@ private fun HideAndRemindSheet(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(14.dp))
-            val pickedClockLabel = if (atHour >= 0) {
-                LocalTime.of(atHour, atMinute).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
-            } else null
-            DurationRow(
-                HIDE_REMIND_PRESETS,
-                inMinutes,
-                onSelect = { atHour = -1; inMinutes = it },
-                onOther = { picking = true },
-                prefix = "In ",
-                customLabel = pickedClockLabel,
-                otherIcon = R.drawable.ic_schedule,
-                otherDescription = "Pick a time",
-            )
-            Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier.fillMaxWidth().clickable { keepOnList = !keepOnList }.padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Keep it on my list too", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Off: hides it until then (it waits under Coming up).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = keepOnList, onCheckedChange = { keepOnList = it })
+            ReminderTimePicker(reminderTime) { reminderTime = it }
+            FormSwitch("Keep it on my list too", keepOnList, "When off, it waits in Coming up until the reminder.") {
+                keepOnList = it
             }
             Spacer(Modifier.height(12.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalIconToggleButton(
-                    checked = !alarm,
-                    onCheckedChange = { muted -> alarm = !muted },
-                    shapes = IconButtonDefaults.toggleableShapes(),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_bell_off),
-                        contentDescription = if (alarm) "Silence reminder" else "Ring like an alarm",
-                    )
-                }
+                ReminderAlarmToggle(alarm) { alarm = it }
                 Spacer(Modifier.weight(1f))
                 Button(
                     onClick = {
-                        val reminder = Reminder.once(todo.text, targetAt(), alarm, steps = todo.steps)
+                        val reminder = Reminder.once(todo.text, reminderTime.target(), alarm, steps = todo.steps)
                         ReminderStore.save(reminder)
                         onSaved(reminder, keepOnList)
                     },
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = 48.dp),
                 ) {
-                    val target = targetAt(now)
-                    val isTomorrow = Instant.ofEpochMilli(target).atZone(ZoneId.systemDefault()).toLocalDate()
-                        .isAfter(LocalDate.now(ZoneId.systemDefault()))
-                    val whenLabel = if (isTomorrow) "tomorrow ${clockTime(target)}" else "at ${clockTime(target)}"
-                    Text(if (alarm) "Ring $whenLabel" else "Remind $whenLabel")
+                    Text("Save")
                 }
             }
         }

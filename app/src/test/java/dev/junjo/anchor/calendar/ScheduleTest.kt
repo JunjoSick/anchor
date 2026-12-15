@@ -42,6 +42,23 @@ class ScheduleTest {
         updatedAt = 2,
     )
 
+    @Test fun editorPreviewSkipsElapsedAlertsAndMatchesTheFirstScheduledTrigger() {
+        val early = event(startMinute = 7 * 60, endMinute = null)
+        val date = early.localDate
+        val now = ms("2026-12-03T06:00")
+        val first = Schedule.firstAlertOnDate(early.alerts, date, early.startAt(date, ROME), 8 * 60, ROME, now)
+        assertEquals(ms("2026-12-03T06:30"), first)
+        assertEquals(Schedule.computeAlertInstants(early, date, 0, 8, 0, ROME, now).first().triggerAt, first)
+        assertNull(Schedule.firstAlertOnDate(early.alerts, date, early.startAt(date, ROME), 8 * 60, ROME, ms("2026-12-03T07:00")))
+    }
+
+    @Test fun allDayPreviewUsesBriefingTimeAndIgnoresTimedAlerts() {
+        val date = LocalDate.of(2026, 12, 3)
+        val now = ms("2026-12-03T07:00")
+        assertNull(Schedule.firstAlertOnDate(listOf(AdvanceAlert.AT_START), date, null, 495, ROME, now))
+        assertEquals(ms("2026-12-03T08:15"), Schedule.firstAlertOnDate(AdvanceAlert.entries, date, null, 495, ROME, now))
+    }
+
     @Test fun recurrenceHandlesMonthEndAndLeapYears() {
         val monthly = event(date = "2026-01-31", repeat = EventRepeat.MONTHLY)
         assertTrue(Schedule.occursOn(monthly, LocalDate.of(2026, 1, 31)))

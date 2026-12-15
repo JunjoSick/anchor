@@ -18,20 +18,25 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -46,10 +51,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.core.app.NotificationManagerCompat
 import dev.junjo.anchor.AnchorTileService
@@ -57,6 +65,7 @@ import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.NoteTileService
 import dev.junjo.anchor.QuickAddTileService
 import dev.junjo.anchor.R
+import dev.junjo.anchor.durationText
 import dev.junjo.anchor.TripTileService
 import dev.junjo.anchor.anchor.Anchors
 import dev.junjo.anchor.anchor.UsageTracker
@@ -166,8 +175,9 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     val antiDriftOn = usageAccess && antiDriftPref
     val newTodoAtTop by AppPrefs.newTodoAtTopFlow.collectAsState()
     val snoozeMins by AppPrefs.snoozeMinutesFlow.collectAsState()
-    var pickingSnooze by remember { mutableStateOf(false) }
-    var pickingSnoozeCustom by remember { mutableStateOf(false) }
+    val delayDescription = "Default Focus start delay and snooze time for reminders and pinned pills."
+    var pickingSnooze by rememberSaveable { mutableStateOf(false) }
+    var pickingSnoozeCustom by rememberSaveable { mutableStateOf(false) }
     var calendarGranted by remember(refresh) { mutableStateOf(DeviceCalendars.hasPermission(ctx)) }
     var calendarsExpanded by remember { mutableStateOf(false) }
     val hiddenCalendars by AppPrefs.hiddenCalendarsFlow.collectAsState()
@@ -179,7 +189,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     }
     var morningMins by remember { mutableIntStateOf(AppPrefs.morningBriefingMinutes(ctx)) }
     var eveningMins by remember { mutableIntStateOf(AppPrefs.eveningBriefingMinutes(ctx)) }
-    var pickingBriefing by remember { mutableStateOf<String?>(null) }
+    var pickingBriefing by rememberSaveable { mutableStateOf<String?>(null) }
 
     val calendarPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         calendarGranted = ok || DeviceCalendars.hasPermission(ctx)
@@ -195,9 +205,9 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             onDismissRequest = { pickingSnooze = false },
             title = { Text("Start in / snooze") },
             text = {
-                Column(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
                     Text(
-                        "Default delay for Focus “Start in”, reminder snooze, and snoozing pinned pills.",
+                        delayDescription,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -219,7 +229,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             confirmButton = {
                 TextButton(onClick = { pickingSnooze = false }, shapes = ButtonDefaults.shapes()) { Text("Done") }
             },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         )
     }
 
@@ -227,6 +237,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         DurationDialog(
             title = "Start in / snooze",
             initialMinutes = snoozeMins,
+            maxMinutes = AppPrefs.MAX_SNOOZE_MINUTES,
             onDismiss = { pickingSnoozeCustom = false },
             onPick = { mins ->
                 AppPrefs.setSnoozeMinutes(ctx, mins)
@@ -243,7 +254,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             is24Hour = DateFormat.is24HourFormat(ctx),
         )
         ClockTimeDialog(
-            title = if (which == "morning") "Morning Today briefing" else "Evening Tomorrow check",
+            title = if (which == "morning") "Morning briefing" else "Evening check",
             state = tp,
             onDismiss = { pickingBriefing = null },
             onConfirm = {
@@ -351,7 +362,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         Spacer(Modifier.height(2.dp))
         SettingRow(
             title = "New to-dos at top",
-            about = "On: new Today to-dos land at #1 on the bubble and widget. Off: new ones append at the bottom.",
+            about = "Quick Add defaults to the ${if (newTodoAtTop) "top" else "bottom"} of Today. You can change it for each to-do.",
             checked = newTodoAtTop,
             shape = segmentShape(4, 6),
         ) { AppPrefs.setNewTodoAtTop(ctx, it) }
@@ -359,24 +370,20 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         Surface(shape = segmentShape(5, 6), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
             Row(
                 Modifier
-                    .clickable { pickingSnooze = true }
+                    .clickable(role = Role.Button, onClickLabel = "Change delay") { pickingSnooze = true }
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Start in / snooze", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Default delay for Focus “Start in”, reminder snooze, and snoozing pinned pills.",
+                        delayDescription,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Text(
-                    shortDuration(snoozeMins),
-                    style = MaterialTheme.typography.titleSmallEmphasized,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                EditableSettingValue(durationText(snoozeMins))
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -425,8 +432,9 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                         Row(
                             Modifier
                                 .fillMaxWidth()
-                                .clickable {
-                                    AppPrefs.setCalendarVisible(ctx, cal.id, !shown)
+                                .heightIn(min = 48.dp)
+                                .toggleable(shown, role = Role.Switch) {
+                                    AppPrefs.setCalendarVisible(ctx, cal.id, it)
                                     Widgets.refresh(ctx, scheduleBoundary = true)
                                     scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
                                 }
@@ -443,14 +451,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                                     )
                                 }
                             }
-                            Switch(
-                                checked = shown,
-                                onCheckedChange = {
-                                    AppPrefs.setCalendarVisible(ctx, cal.id, it)
-                                    Widgets.refresh(ctx, scheduleBoundary = true)
-                                    scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
-                                },
-                            )
+                            Switch(checked = shown, onCheckedChange = null)
                         }
                     }
                 }
@@ -460,48 +461,40 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         Surface(shape = segmentShape(1, 3), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
             Row(
                 Modifier
-                    .clickable { pickingBriefing = "morning" }
+                    .clickable(role = Role.Button, onClickLabel = "Change time") { pickingBriefing = "morning" }
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Morning Today card", style = MaterialTheme.typography.titleMedium)
+                    Text("Morning briefing", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Silent overview of today's events & horizon heads-ups when you open Anchor.",
+                        "See today’s events and upcoming reminders when you open Anchor.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Text(
-                    formatBriefingTime(morningMins),
-                    style = MaterialTheme.typography.titleSmallEmphasized,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                EditableSettingValue(formatBriefingTime(morningMins))
             }
         }
         Spacer(Modifier.height(2.dp))
         Surface(shape = segmentShape(2, 3), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
             Row(
                 Modifier
-                    .clickable { pickingBriefing = "evening" }
+                    .clickable(role = Role.Button, onClickLabel = "Change time") { pickingBriefing = "evening" }
                     .padding(horizontal = 20.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Evening Tomorrow check", style = MaterialTheme.typography.titleMedium)
+                    Text("Evening check", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Silent smart-escalating check (amber pill + unlock/charger card + wake-alarm check) when tomorrow has timed events.",
+                        "See tomorrow’s plans and check your wake-up alarm.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 Spacer(Modifier.width(12.dp))
-                Text(
-                    formatBriefingTime(eveningMins),
-                    style = MaterialTheme.typography.titleSmallEmphasized,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                EditableSettingValue(formatBriefingTime(eveningMins))
             }
         }
         Spacer(Modifier.height(16.dp))
@@ -547,6 +540,13 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
 }
 
 @Composable
+private fun EditableSettingValue(value: String) {
+    Text(value, style = MaterialTheme.typography.titleSmallEmphasized, color = MaterialTheme.colorScheme.primary)
+    Spacer(Modifier.width(6.dp))
+    Icon(painterResource(R.drawable.ic_edit), null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+}
+
+@Composable
 private fun SettingRow(
     title: String,
     about: String,
@@ -556,7 +556,7 @@ private fun SettingRow(
 ) {
     Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
         Row(
-            Modifier.clickable { onChange(!checked) }.padding(horizontal = 20.dp, vertical = 16.dp),
+            Modifier.toggleable(checked, role = Role.Switch, onValueChange = onChange).padding(horizontal = 20.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -564,7 +564,7 @@ private fun SettingRow(
                 Text(about, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Spacer(Modifier.width(16.dp))
-            Switch(checked = checked, onCheckedChange = onChange)
+            Switch(checked = checked, onCheckedChange = null)
         }
     }
 }

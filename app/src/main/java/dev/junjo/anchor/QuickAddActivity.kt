@@ -51,6 +51,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -58,13 +59,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalIconToggleButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SplitButtonDefaults
 import androidx.compose.material3.SplitButtonLayout
@@ -73,7 +71,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.ToggleButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -119,20 +116,16 @@ import dev.junjo.anchor.timer.FocusTimer
 import dev.junjo.anchor.trip.TripPolicy
 import dev.junjo.anchor.trip.Trips
 import dev.junjo.anchor.ui.AnchorTheme
+import dev.junjo.anchor.ui.ChoiceRow
 import dev.junjo.anchor.ui.DurationDialog
 import dev.junjo.anchor.ui.DurationRow
 import dev.junjo.anchor.ui.EventSheet
-import dev.junjo.anchor.ui.RemindWhenDialog
+import dev.junjo.anchor.ui.ReminderAlarmToggle
+import dev.junjo.anchor.ui.ReminderTime
+import dev.junjo.anchor.ui.ReminderTimePicker
 import dev.junjo.anchor.ui.ReminderSheet
-import dev.junjo.anchor.ui.rememberNow
-import dev.junjo.anchor.ui.shortDuration
+import java.time.LocalDateTime
 import kotlinx.coroutines.delay
-import java.time.Instant
-import java.time.LocalDate
-import java.time.LocalTime
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 /**
  * One fast capture sheet over whatever you were doing, opened from +, the bubble, the widget,
@@ -307,17 +300,36 @@ private enum class TodoPlacement(val label: String, val icon: Int, val descripti
     TODAY_BOTTOM("Today", R.drawable.ic_vertical_align_bottom, "Bottom of Today"),
     TODAY_TOP("Today", R.drawable.ic_vertical_align_top, "Top of Today"),
     WHENEVER("Whenever", R.drawable.ic_inbox, "Whenever"),
-    ;
-
-    fun next(): TodoPlacement = when (this) {
-        TODAY_BOTTOM -> TODAY_TOP
-        TODAY_TOP -> WHENEVER
-        WHENEVER -> TODAY_BOTTOM
-    }
 }
 
-/** "Remind me in" quick picks, in minutes. */
-private val REMIND_IN = listOf(10, 30, 60, 120)
+@Composable
+private fun PlacementMenu(placement: TodoPlacement, onSelect: (TodoPlacement) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        TextButton(
+            onClick = { expanded = true },
+            contentPadding = PaddingValues(horizontal = 6.dp),
+            modifier = Modifier.heightIn(min = 48.dp),
+        ) {
+            Icon(painterResource(placement.icon), placement.description, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(placement.label)
+            Icon(painterResource(R.drawable.ic_expand_more), "Choose placement", modifier = Modifier.size(18.dp))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            TodoPlacement.entries.forEach { option ->
+                DropdownMenuItem(
+                    text = { Text(option.description) },
+                    leadingIcon = { Icon(painterResource(option.icon), null) },
+                    trailingIcon = if (option == placement) {
+                        { Icon(painterResource(R.drawable.ic_check), "Selected") }
+                    } else null,
+                    onClick = { expanded = false; onSelect(option) },
+                )
+            }
+        }
+    }
+}
 
 /** The shared shell: a dimmed backdrop that closes on tap, and a spring-sized sheet rising from the bottom. */
 @Composable
@@ -492,13 +504,13 @@ private fun CaptureSheetContent(
     var checklist by rememberSaveable { mutableStateOf(Checklist.isChecklist(initialText)) }
 
     // Remind state
-    var inMinutes by rememberSaveable { mutableIntStateOf(30) }
-    var atHour by rememberSaveable { mutableIntStateOf(-1) }
-    var atMinute by rememberSaveable { mutableIntStateOf(0) }
-    var alarm by rememberSaveable { mutableStateOf(true) }
-    var remindPicking by rememberSaveable { mutableStateOf(false) }
+    // A routine has different defaults. Only carry over choices the user actually made.
+    var pickedTime by rememberSaveable { mutableStateOf<ReminderTime?>(null) }
+    var pickedAlarm by rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val reminderTime = pickedTime ?: ReminderTime()
+    val alarm = pickedAlarm ?: true
     var repeatOpen by rememberSaveable { mutableStateOf(false) }
-    var eventOpen by rememberSaveable { mutableStateOf(false) }
+    var eventAt by rememberSaveable { mutableStateOf<LocalDateTime?>(null) }
 
     // Focus state
     val timer by FocusTimer.state.collectAsState()
@@ -509,7 +521,6 @@ private fun CaptureSheetContent(
 
     val lineFocus = remember { FocusRequester() }
     val noteFocus = remember { FocusRequester() }
-    val now = rememberNow(active = tab == CaptureTab.REMIND, periodMs = 15_000L)
 
     // Focus/keyboard choreography: open up for typing, tuck away when switching with text ready to schedule or focus.
     LaunchedEffect(tab) {
@@ -536,10 +547,6 @@ private fun CaptureSheetContent(
             CaptureTab.FOCUS -> keyboard?.hide()
         }
     }
-
-    fun remindAt(base: Long = System.currentTimeMillis()): Long =
-        if (atHour >= 0) Reminder.nextOccurrence(atHour, atMinute, Instant.ofEpochMilli(base).atZone(ZoneId.systemDefault()))
-        else base + inMinutes * 60_000L
 
     fun saveTodo(closeAfter: Boolean, forceTop: Boolean = false) {
         if (text.isBlank()) return
@@ -573,7 +580,7 @@ private fun CaptureSheetContent(
 
     fun saveReminder() {
         if (text.isBlank()) return
-        ReminderStore.save(Reminder.once(text, remindAt(), alarm))
+        ReminderStore.save(Reminder.once(text, reminderTime.target(), alarm))
         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
         onClose()
     }
@@ -592,30 +599,26 @@ private fun CaptureSheetContent(
     }
 
     // Dialogs & sub-sheets
-    if (remindPicking) {
-        RemindWhenDialog(
-            initialMinutes = inMinutes,
-            initialHour = atHour.takeIf { it >= 0 },
-            initialMinute = atMinute,
-            defaultToClock = atHour >= 0 || inMinutes in REMIND_IN,
-            onDismiss = { remindPicking = false },
-            onPickClock = { h, m -> atHour = h; atMinute = m; remindPicking = false },
-            onPickDuration = { m -> atHour = -1; inMinutes = m; remindPicking = false },
-        )
-    }
     if (repeatOpen) {
         ReminderSheet(
             initial = null,
             initialText = text.trim(),
             startOnRepeat = true,
-            onDismiss = { repeatOpen = false; onClose() },
+            initialTime = pickedTime,
+            initialAlarm = pickedAlarm,
+            onDismiss = { repeatOpen = false },
+            onSaved = onClose,
         )
     }
-    if (eventOpen) {
+    eventAt?.let { target ->
         EventSheet(
             initial = null,
             initialTitle = text.trim(),
-            onDismiss = { eventOpen = false; onClose() },
+            initialDate = target.toLocalDate(),
+            initialReminderTime = target.toLocalTime(),
+            initialAlarm = alarm,
+            onDismiss = { eventAt = null },
+            onSaved = onClose,
         )
     }
     when (focusPicking) {
@@ -718,26 +721,25 @@ private fun CaptureSheetContent(
                 when (shownTab) {
                     CaptureTab.TODO -> {
                         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
+                            FlowRow(
                                 Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                itemVerticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Surface(
                                     shape = RoundedCornerShape(50),
                                     color = if (todoChecklist) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     contentColor = if (todoChecklist) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier
-                                        .heightIn(min = 38.dp)
+                                        .heightIn(min = 48.dp)
                                         .clip(RoundedCornerShape(50))
-                                        .semantics { role = Role.Checkbox; selected = todoChecklist }
-                                        .clickable {
+                                        .toggleable(todoChecklist, role = Role.Checkbox) {
                                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                            todoChecklist = !todoChecklist
+                                            todoChecklist = it
                                         },
                                 ) {
                                     Row(
-                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        Modifier.padding(horizontal = 9.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Icon(
@@ -754,16 +756,15 @@ private fun CaptureSheetContent(
                                     color = if (todoSpoiler) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
                                     contentColor = if (todoSpoiler) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier
-                                        .heightIn(min = 38.dp)
+                                        .heightIn(min = 48.dp)
                                         .clip(RoundedCornerShape(50))
-                                        .semantics { role = Role.Checkbox; selected = todoSpoiler }
-                                        .clickable {
+                                        .toggleable(todoSpoiler, role = Role.Checkbox) {
                                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                            todoSpoiler = !todoSpoiler
+                                            todoSpoiler = it
                                         },
                                 ) {
                                     Row(
-                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                        Modifier.padding(horizontal = 9.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Icon(
@@ -775,40 +776,10 @@ private fun CaptureSheetContent(
                                         Text("Hide", style = MaterialTheme.typography.labelLarge, maxLines = 1)
                                     }
                                 }
-                                Spacer(Modifier.weight(1f))
-                                val placeBg = when (placement) {
-                                    TodoPlacement.TODAY_TOP -> MaterialTheme.colorScheme.primaryContainer
-                                    TodoPlacement.WHENEVER -> MaterialTheme.colorScheme.tertiaryContainer
-                                    TodoPlacement.TODAY_BOTTOM -> MaterialTheme.colorScheme.surfaceContainerHigh
-                                }
-                                val placeFg = when (placement) {
-                                    TodoPlacement.TODAY_TOP -> MaterialTheme.colorScheme.onPrimaryContainer
-                                    TodoPlacement.WHENEVER -> MaterialTheme.colorScheme.onTertiaryContainer
-                                    TodoPlacement.TODAY_BOTTOM -> MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = placeBg,
-                                    contentColor = placeFg,
-                                    modifier = Modifier
-                                        .heightIn(min = 38.dp)
-                                        .clip(RoundedCornerShape(50))
-                                        .clickable {
-                                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                            placement = placement.next()
-                                        },
-                                ) {
-                                    Row(
-                                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-                                        Spacer(Modifier.width(5.dp))
-                                        Icon(
-                                            painterResource(placement.icon),
-                                            contentDescription = placement.description,
-                                            modifier = Modifier.size(16.dp),
-                                        )
+                                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                                    PlacementMenu(placement) {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        placement = it
                                     }
                                 }
                             }
@@ -856,19 +827,7 @@ private fun CaptureSheetContent(
                         }
                     }
                     CaptureTab.REMIND -> {
-                        val pickedClockLabel = if (atHour >= 0) {
-                            LocalTime.of(atHour, atMinute).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
-                        } else null
-                        DurationRow(
-                            REMIND_IN,
-                            inMinutes,
-                            onSelect = { atHour = -1; inMinutes = it },
-                            onOther = { remindPicking = true },
-                            prefix = "In ",
-                            customLabel = pickedClockLabel,
-                            otherIcon = R.drawable.ic_schedule,
-                            otherDescription = "Pick a time",
-                        )
+                        ReminderTimePicker(reminderTime) { pickedTime = it }
                     }
                     CaptureTab.FOCUS -> {
                         Column(Modifier.fillMaxWidth()) {
@@ -877,7 +836,7 @@ private fun CaptureSheetContent(
                                 focusMinutes,
                                 onSelect = { focusMinutes = it },
                                 onOther = { focusPicking = "focus" },
-                                prefix = "Focus for ",
+                                label = "Focus for",
                             )
                             if (timer.isActive) {
                                 Text(
@@ -909,10 +868,10 @@ private fun CaptureSheetContent(
         else -> ButtonDefaults.buttonColors()
     }
 
-    Row(
+    FlowRow(
         Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         when (tab) {
             CaptureTab.TODO -> {
@@ -933,6 +892,8 @@ private fun CaptureSheetContent(
                             .heightIn(min = 48.dp)
                             .clip(RoundedCornerShape(50))
                             .combinedClickable(
+                                role = Role.Button,
+                                onLongClickLabel = "Add to top of Today",
                                 onClick = { saveTodo(closeAfter = true) },
                                 onLongClick = { saveTodo(closeAfter = true, forceTop = true) },
                             ),
@@ -963,46 +924,32 @@ private fun CaptureSheetContent(
             }
 
             CaptureTab.REMIND -> {
-                FilledTonalIconToggleButton(
-                    checked = !alarm,
-                    onCheckedChange = { muted ->
+                Box(Modifier.weight(1f)) {
+                    ReminderAlarmToggle(alarm) {
                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        alarm = !muted
-                    },
-                    shapes = IconButtonDefaults.toggleableShapes(),
-                    modifier = Modifier.size(48.dp),
-                ) {
-                    Icon(
-                        painterResource(R.drawable.ic_bell_off),
-                        contentDescription = if (alarm) "Silence reminder" else "Ring like an alarm",
-                    )
+                        pickedAlarm = it
+                    }
                 }
                 TextButton(
-                    onClick = { eventOpen = true },
+                    onClick = {
+                        keyboard?.hide()
+                        eventAt = reminderTime.localTarget()
+                    },
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text("Date…") }
                 TextButton(
-                    onClick = { repeatOpen = true },
+                    onClick = { keyboard?.hide(); repeatOpen = true },
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.heightIn(min = 48.dp),
                 ) { Text("Repeat…") }
-                Spacer(Modifier.weight(1f))
-                val target = remindAt(now)
-                val isTomorrow = Instant.ofEpochMilli(target).atZone(ZoneId.systemDefault()).toLocalDate()
-                    .isAfter(LocalDate.now(ZoneId.systemDefault()))
-                val whenLabel = if (isTomorrow) "tomorrow ${clockTime(target)}" else "at ${clockTime(target)}"
                 Button(
                     onClick = { saveReminder() },
                     enabled = text.isNotBlank(),
                     colors = ctaColors,
                     shapes = ButtonDefaults.shapes(),
                     modifier = Modifier.heightIn(min = 48.dp),
-                ) {
-                    Text(if (alarm) "Ring $whenLabel" else "Remind $whenLabel", maxLines = 1)
-                }
+                ) { Text("Save") }
             }
 
             CaptureTab.NOTE -> {
@@ -1019,16 +966,15 @@ private fun CaptureSheetContent(
                     color = checkBg,
                     contentColor = checkFg,
                     modifier = Modifier
-                        .heightIn(min = 44.dp)
+                        .heightIn(min = 48.dp)
                         .clip(RoundedCornerShape(50))
-                        .semantics { role = Role.Checkbox; selected = checklist }
-                        .clickable {
+                        .toggleable(checklist, role = Role.Checkbox) {
                             view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            checklist = !checklist
+                            checklist = it
                         },
                 ) {
                     Row(
-                        Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        Modifier.padding(horizontal = 9.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -1045,6 +991,7 @@ private fun CaptureSheetContent(
                 if (text.isNotBlank()) {
                     TextButton(
                         onClick = { saveNote(closeAfter = false) },
+                        contentPadding = PaddingValues(horizontal = 8.dp),
                         shapes = ButtonDefaults.shapes(),
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) { Text("+ Another") }
@@ -1143,7 +1090,7 @@ private fun FocusStartActions(
             AppPrefs.READY_CHOICES.forEach { m ->
                 DropdownMenuItem(text = { Text("Start in ${durationText(m)}") }, onClick = { onMenuChange(false); onStart(m) })
             }
-            DropdownMenuItem(text = { Text("Other…") }, onClick = { onMenuChange(false); onPickReady() })
+            DropdownMenuItem(text = { Text("Custom delay…") }, onClick = { onMenuChange(false); onPickReady() })
         }
     }
     Button(
@@ -1199,7 +1146,7 @@ private fun DedicatedFocusContent(label: String?, todoId: String, onClose: () ->
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier.padding(start = 4.dp, bottom = 12.dp),
     )
-    DurationRow(AppPrefs.FOCUS_PRESETS, focus, onSelect = { focus = it }, onOther = { picking = "focus" }, prefix = "Focus for ")
+    DurationRow(AppPrefs.FOCUS_PRESETS, focus, onSelect = { focus = it }, onOther = { picking = "focus" }, label = "Focus for")
     if (timer.isActive) {
         Text(
             "Replaces the timer that's running.",
@@ -1209,10 +1156,10 @@ private fun DedicatedFocusContent(label: String?, todoId: String, onClose: () ->
         )
     }
     Spacer(Modifier.height(14.dp))
-    Row(
+    FlowRow(
         Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-        verticalAlignment = Alignment.CenterVertically,
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         FocusStartActions(
             readyMinutes = ready,
@@ -1315,30 +1262,7 @@ private fun TripSheetContent(initialText: String, onClose: () -> Unit) {
     }
 
     Spacer(Modifier.height(12.dp))
-    val presets = TripPolicy.PRESET_MINUTES
-    Row(
-        Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-    ) {
-        presets.forEachIndexed { i, m ->
-            ToggleButton(
-                checked = minutes == m,
-                onCheckedChange = { minutes = m },
-                shapes = when (i) {
-                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                    presets.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                },
-                contentPadding = PaddingValues(horizontal = 4.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .semantics { role = Role.RadioButton; contentDescription = shortDuration(m) },
-            ) {
-                Text(shortDuration(m), maxLines = 1, overflow = TextOverflow.Clip)
-            }
-        }
-    }
+    ChoiceRow(TripPolicy.PRESET_MINUTES, minutes, ::durationText) { minutes = it }
 
     if (!canOverlay) {
         Text(

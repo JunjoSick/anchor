@@ -1,33 +1,29 @@
 package dev.junjo.anchor.ui
 
 import android.text.format.DateFormat
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -46,18 +42,24 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
+import dev.junjo.anchor.AppPrefs
+import dev.junjo.anchor.R
 import dev.junjo.anchor.calendar.AdvanceAlert
 import dev.junjo.anchor.calendar.CalendarEvent
 import dev.junjo.anchor.calendar.DeviceEvent
 import dev.junjo.anchor.calendar.EventRepeat
 import dev.junjo.anchor.calendar.EventStore
 import dev.junjo.anchor.calendar.ExternalEventAlerts
+import dev.junjo.anchor.calendar.Schedule
 import dev.junjo.anchor.clockTime
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
@@ -69,27 +71,37 @@ private val EVENT_DATE_FMT = DateTimeFormatter.ofPattern("EEE d MMM yyyy", Local
  * Create or edit a dated Anchor calendar event with optional time-blocking, recurrence, and
  * multi-stage ADHD advance heads-up presets (1w, 2d, day before 10:00, morning of, 30m, at time).
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun EventSheet(
     initial: CalendarEvent?,
     onDismiss: () -> Unit,
     initialTitle: String = "",
     initialDate: LocalDate = LocalDate.now(),
+    onSaved: () -> Unit = onDismiss,
+    initialReminderTime: LocalTime? = null,
+    initialAlarm: Boolean = false,
 ) {
     val ctx = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val today = remember { LocalDate.now() }
+    val now = rememberNow(active = true, periodMs = 60_000L)
+    val today = Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()).toLocalDate()
 
     var title by rememberSaveable { mutableStateOf(initial?.title ?: initialTitle) }
     var dateIso by rememberSaveable { mutableStateOf(initial?.date ?: initialDate.toString()) }
     var allDay by rememberSaveable { mutableStateOf(initial?.isAllDay ?: false) }
-    var startMinute by rememberSaveable { mutableIntStateOf(initial?.startMinute ?: (9 * 60)) }
+    var startMinute by rememberSaveable {
+        mutableIntStateOf(initial?.startMinute ?: initialReminderTime?.let { it.hour * 60 + it.minute } ?: (9 * 60))
+    }
     var hasEnd by rememberSaveable { mutableStateOf(initial?.endMinute != null) }
     var endMinute by rememberSaveable { mutableIntStateOf(initial?.endMinute ?: (10 * 60)) }
     var repeat by rememberSaveable { mutableStateOf(initial?.repeat ?: EventRepeat.NONE) }
-    var alerts by remember { mutableStateOf(initial?.alerts ?: CalendarEvent.DEFAULT_ALERTS) }
-    var alarm by rememberSaveable { mutableStateOf(initial?.alarm ?: false) }
+    // Quick Add already has a time. Keep that alert when moving it onto the calendar.
+    var alerts by rememberSaveable {
+        val defaults = if (initialReminderTime != null) setOf(AdvanceAlert.AT_START) else CalendarEvent.DEFAULT_ALERTS
+        mutableStateOf(initial?.alerts ?: defaults)
+    }
+    var alarm by rememberSaveable { mutableStateOf(initial?.alarm ?: initialAlarm) }
     var addAsGoal by rememberSaveable { mutableStateOf(initial?.addAsGoal ?: true) }
     var notes by rememberSaveable { mutableStateOf(initial?.notes.orEmpty()) }
 
@@ -105,6 +117,7 @@ fun EventSheet(
             onDismissRequest = { pickingDate = false },
             confirmButton = {
                 TextButton(
+                    enabled = dpState.selectedDateMillis != null,
                     onClick = {
                         dpState.selectedDateMillis?.let { ms ->
                             dateIso = Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate().toString()
@@ -123,7 +136,11 @@ fun EventSheet(
     }
 
     pickingTime?.let { which ->
-        val cur = if (which == "start") startMinute else endMinute
+        val cur = when {
+            which == "start" -> startMinute
+            hasEnd -> endMinute
+            else -> (startMinute + 60).coerceAtMost(1439)
+        }
         val tpState = rememberTimePickerState(
             initialHour = (cur / 60).coerceIn(0, 23),
             initialMinute = cur % 60,
@@ -133,14 +150,17 @@ fun EventSheet(
             title = if (which == "start") "Start time" else "End time",
             state = tpState,
             onDismiss = { pickingTime = null },
+            error = if (which == "end" && tpState.hour * 60 + tpState.minute <= startMinute) {
+                "Choose a time after ${formatMinute(startMinute)}."
+            } else null,
             onConfirm = {
                 val m = tpState.hour * 60 + tpState.minute
                 if (which == "start") {
                     startMinute = m
-                    if (hasEnd && endMinute <= m) endMinute = (m + 60).coerceAtMost(23 * 60 + 55)
+                    if (hasEnd && endMinute <= m) endMinute = (m + 60).coerceAtMost(1439)
                 } else {
                     endMinute = m
-                    hasEnd = m > startMinute
+                    hasEnd = true
                 }
                 pickingTime = null
             },
@@ -150,16 +170,19 @@ fun EventSheet(
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             Modifier
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp)
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp),
+                .padding(horizontal = 24.dp),
         ) {
             Text(
-                if (initial == null) "New event" else "Edit event",
+                when {
+                    initial != null -> "Edit event"
+                    initialReminderTime != null -> "Dated reminder"
+                    else -> "New event"
+                },
                 style = MaterialTheme.typography.headlineSmallEmphasized,
             )
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(8.dp))
             TextField(
                 value = title,
                 onValueChange = { title = it },
@@ -174,154 +197,68 @@ fun EventSheet(
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             )
 
-            Spacer(Modifier.height(14.dp))
-            Text("Date", style = MaterialTheme.typography.titleSmall)
-            Spacer(Modifier.height(6.dp))
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                FilterChip(
-                    selected = pickedDate == today,
-                    onClick = { dateIso = today.toString() },
-                    label = { Text("Today") },
-                )
-                FilterChip(
-                    selected = pickedDate == today.plusDays(1),
-                    onClick = { dateIso = today.plusDays(1).toString() },
-                    label = { Text("Tomorrow") },
-                )
-                FilterChip(
-                    selected = pickedDate == today.plusDays(7),
-                    onClick = { dateIso = today.plusDays(7).toString() },
-                    label = { Text("+1 week") },
-                )
-                FilterChip(
-                    selected = pickedDate != today && pickedDate != today.plusDays(1) && pickedDate != today.plusDays(7),
-                    onClick = { pickingDate = true },
-                    label = { Text(pickedDate.format(EVENT_DATE_FMT)) },
-                )
+            Spacer(Modifier.height(8.dp))
+            val dateLabel = when (pickedDate) {
+                today -> "Date · Today"
+                today.plusDays(1) -> "Date · Tomorrow"
+                else -> "Date"
             }
+            PickerField(
+                dateLabel, pickedDate.format(EVENT_DATE_FMT), R.drawable.ic_calendar,
+                onClick = { pickingDate = true }, action = "Choose date",
+            )
+            PickerShortcuts(
+                options = listOf("Today" to 0L, "Tomorrow" to 1L, "In 1 week" to 7L),
+                label = { it.first },
+                onPick = { dateIso = today.plusDays(it.second).toString() },
+            )
 
-            Spacer(Modifier.height(10.dp))
-            Row(
-                Modifier.fillMaxWidth().clickable { allDay = !allDay }.padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("All day", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                Switch(checked = allDay, onCheckedChange = { allDay = it })
-            }
-
+            FormSwitch("All day", allDay) { allDay = it }
             if (!allDay) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FilterChip(
-                        selected = true,
-                        onClick = { pickingTime = "start" },
-                        label = { Text("Start ${formatMinute(startMinute)}") },
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    PickerField(
+                        "Start", formatMinute(startMinute), R.drawable.ic_schedule,
+                        onClick = { pickingTime = "start" }, modifier = Modifier.weight(1f),
                     )
-                    if (hasEnd) {
-                        FilterChip(
-                            selected = true,
-                            onClick = { pickingTime = "end" },
-                            label = { Text("End ${formatMinute(endMinute)}") },
+                    if (!hasEnd && startMinute < 1439) {
+                        Spacer(Modifier.width(8.dp))
+                        TextButton(onClick = { pickingTime = "end" }) { Text("+ End time") }
+                    }
+                }
+                if (hasEnd) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        PickerField(
+                            "End", formatMinute(endMinute), R.drawable.ic_schedule,
+                            onClick = { pickingTime = "end" }, modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { hasEnd = false }, shapes = ButtonDefaults.shapes()) { Text("Clear") }
-                    } else {
-                        FilterChip(
-                            selected = false,
-                            onClick = {
-                                endMinute = (startMinute + 60).coerceAtMost(23 * 60 + 55)
-                                hasEnd = true
-                                pickingTime = "end"
-                            },
-                            label = { Text("+ End time") },
-                        )
+                        IconButton(onClick = { hasEnd = false }) {
+                            Icon(painterResource(R.drawable.ic_close), "Remove end time")
+                        }
+                    }
+                    if (endMinute <= startMinute) {
+                        Text("Change the start or remove the end time.", color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
             Text("Repeat", style = MaterialTheme.typography.titleSmall)
             Spacer(Modifier.height(6.dp))
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                EventRepeat.entries.forEach { r ->
-                    FilterChip(
-                        selected = repeat == r,
-                        onClick = { repeat = r },
-                        label = { Text(r.label) },
-                    )
-                }
-            }
+            ChoiceRow(EventRepeat.entries, repeat, { it.label }) { repeat = it }
 
-            Spacer(Modifier.height(12.dp))
-            Text("Remind me", style = MaterialTheme.typography.titleSmall)
-            Text(
-                "Advance day reminders fire at 10:00 AM so future events never blindside you.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp, bottom = 6.dp),
+            Spacer(Modifier.height(8.dp))
+            EventAlerts(
+                allDay = allDay,
+                alerts = alerts,
+                onChange = { alerts = it },
+                addAsGoal = addAsGoal,
+                onGoalChange = { addAsGoal = it },
+                alarm = alarm,
+                onAlarmChange = { alarm = it },
             )
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                AdvanceAlert.entries
-                    .filter { !allDay || !it.requiresTimed }
-                    .forEach { preset ->
-                        val selected = preset in alerts
-                        FilterChip(
-                            selected = selected,
-                            onClick = { alerts = if (selected) alerts - preset else alerts + preset },
-                            label = { Text(preset.shortLabel) },
-                        )
-                    }
-            }
 
-            Spacer(Modifier.height(8.dp))
-            Row(
-                Modifier.fillMaxWidth().clickable { addAsGoal = !addAsGoal }.padding(vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Put on my list (day of)", style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        "Same-day alerts add this event to your active To-dos.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Switch(checked = addAsGoal, onCheckedChange = { addAsGoal = it })
-            }
-            if (!allDay) {
-                Row(
-                    Modifier.fillMaxWidth().clickable { alarm = !alarm }.padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Ring like an alarm", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "For 30m / At start alerts on appointments you cannot miss.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Switch(checked = alarm, onCheckedChange = { alarm = it })
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(4.dp))
             TextField(
                 value = notes,
                 onValueChange = { notes = it },
@@ -335,37 +272,36 @@ fun EventSheet(
                 ),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
             )
-
-            Spacer(Modifier.height(14.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (initial != null) {
-                    TextButton(
-                        onClick = { EventStore.delete(initial.id); onDismiss() },
-                        shapes = ButtonDefaults.shapes(),
-                    ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            if (initial != null) {
+                TextButton(onClick = { EventStore.delete(initial.id); onDismiss() }) {
+                    Text("Delete event", color = MaterialTheme.colorScheme.error)
                 }
-                Spacer(Modifier.weight(1f))
-                Button(
-                    onClick = {
-                        val effectiveAlerts = alerts.filter { !allDay || !it.requiresTimed }.toSet()
-                        val saved = (initial ?: CalendarEvent.new(title, pickedDate)).copy(
-                            title = title.trim(),
-                            date = pickedDate.toString(),
-                            startMinute = if (allDay) null else startMinute,
-                            endMinute = if (allDay || !hasEnd || endMinute <= startMinute) null else endMinute,
-                            repeat = repeat,
-                            alerts = effectiveAlerts,
-                            alarm = if (allDay) false else alarm,
-                            addAsGoal = addAsGoal,
-                            notes = notes.trim().takeIf { it.isNotEmpty() },
-                        )
-                        EventStore.save(saved)
-                        onDismiss()
-                    },
-                    enabled = title.isNotBlank(),
-                    shapes = ButtonDefaults.shapes(),
-                ) { Text("Save") }
             }
+        }
+        val startAt = if (allDay) null else pickedDate.atTime(startMinute / 60, startMinute % 60)
+            .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+        EventActions(
+            enabled = title.isNotBlank() && (allDay || !hasEnd || endMinute > startMinute),
+            date = pickedDate,
+            startAt = startAt,
+            alerts = alerts,
+            repeats = repeat != EventRepeat.NONE,
+            now = now,
+        ) {
+            val effectiveAlerts = alerts.filter { !allDay || !it.requiresTimed }.toSet()
+            val saved = (initial ?: CalendarEvent.new(title, pickedDate)).copy(
+                title = title.trim(),
+                date = pickedDate.toString(),
+                startMinute = if (allDay) null else startMinute,
+                endMinute = if (allDay || !hasEnd || endMinute <= startMinute) null else endMinute,
+                repeat = repeat,
+                alerts = effectiveAlerts,
+                alarm = if (allDay) false else alarm,
+                addAsGoal = addAsGoal,
+                notes = notes.trim().takeIf { it.isNotEmpty() },
+            )
+            EventStore.save(saved)
+            onSaved()
         }
     }
 }
@@ -374,24 +310,24 @@ fun EventSheet(
  * Lets the user attach Anchor's local multi-stage advance presets onto any read-only Android
  * Calendar (`CalendarContract`) event without writing back to Google Calendar.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ExternalEventAlertSheet(
     event: DeviceEvent,
     onDismiss: () -> Unit,
 ) {
     val existing = remember(event.externalKey) { EventStore.findExternalAlerts(event.externalKey) }
-    var alerts by remember { mutableStateOf(existing?.alerts ?: emptySet()) }
+    var alerts by rememberSaveable { mutableStateOf(existing?.alerts ?: emptySet()) }
     var alarm by rememberSaveable { mutableStateOf(existing?.alarm ?: false) }
     var addAsGoal by rememberSaveable { mutableStateOf(existing?.addAsGoal ?: true) }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(
             Modifier
+                .weight(1f, fill = false)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp)
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp),
+                .padding(bottom = 8.dp),
         ) {
             Text(event.title, style = MaterialTheme.typography.headlineSmallEmphasized)
             val whenText = buildString {
@@ -405,71 +341,114 @@ fun ExternalEventAlertSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 4.dp, bottom = 14.dp),
             )
-            Text("Anchor advance reminders", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Stored locally on your phone — adds reliable Anchor heads-ups on top of your calendar.",
+                "These reminders stay in Anchor. Your calendar won’t change.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 2.dp, bottom = 8.dp),
+                modifier = Modifier.padding(bottom = 12.dp),
             )
-            FlowRow(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                AdvanceAlert.entries
-                    .filter { !event.allDay || !it.requiresTimed }
-                    .forEach { preset ->
-                        val selected = preset in alerts
-                        FilterChip(
-                            selected = selected,
-                            onClick = { alerts = if (selected) alerts - preset else alerts + preset },
-                            label = { Text(preset.shortLabel) },
-                        )
-                    }
-            }
-            if (alerts.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
+            EventAlerts(
+                allDay = event.allDay,
+                alerts = alerts,
+                onChange = { alerts = it },
+                addAsGoal = addAsGoal,
+                onGoalChange = { addAsGoal = it },
+                alarm = alarm,
+                onAlarmChange = { alarm = it },
+            )
+        }
+        EventActions(
+            enabled = true,
+            date = event.date,
+            startAt = event.startAt.takeUnless { event.allDay },
+            alerts = alerts,
+            repeats = false,
+            now = rememberNow(active = true, periodMs = 60_000L),
+        ) {
+            EventStore.saveExternalAlerts(
+                ExternalEventAlerts(
+                    key = event.externalKey,
+                    title = event.title,
+                    eventDate = event.date.toString(),
+                    startAt = event.startAt,
+                    allDay = event.allDay,
+                    alerts = alerts,
+                    alarm = alarm,
+                    addAsGoal = addAsGoal,
+                ),
+            )
+            onDismiss()
+        }
+    }
+}
+
+@Composable
+private fun EventAlerts(
+    allDay: Boolean,
+    alerts: Set<AdvanceAlert>,
+    onChange: (Set<AdvanceAlert>) -> Unit,
+    addAsGoal: Boolean,
+    onGoalChange: (Boolean) -> Unit,
+    alarm: Boolean,
+    onAlarmChange: (Boolean) -> Unit,
+) {
+    val available = AdvanceAlert.entries.filter { !allDay || !it.requiresTimed }
+    val sameDay = available.any { it in alerts && !it.isAdvanceDay }
+    Text("Remind me", style = MaterialTheme.typography.titleSmall)
+    // Keep every target in place when checking several alerts in succession.
+    available.chunked(2).forEach { pair ->
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            pair.forEach { preset ->
+                val checked = preset in alerts
                 Row(
-                    Modifier.fillMaxWidth().clickable { addAsGoal = !addAsGoal }.padding(vertical = 6.dp),
+                    Modifier.weight(1f).heightIn(min = 48.dp)
+                        .toggleable(checked, role = Role.Checkbox) {
+                            onChange(if (it) alerts + preset else alerts - preset)
+                        }.padding(end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("Put on my list (day of)", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                    Switch(checked = addAsGoal, onCheckedChange = { addAsGoal = it })
+                    Checkbox(checked, onCheckedChange = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        if (preset == AdvanceAlert.AT_START) preset.shortLabel else preset.label,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
-                if (!event.allDay) {
-                    Row(
-                        Modifier.fillMaxWidth().clickable { alarm = !alarm }.padding(vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Ring like an alarm", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                        Switch(checked = alarm, onCheckedChange = { alarm = it })
-                    }
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Button(
-                    onClick = {
-                        EventStore.saveExternalAlerts(
-                            ExternalEventAlerts(
-                                key = event.externalKey,
-                                title = event.title,
-                                eventDate = event.date.toString(),
-                                startAt = event.startAt,
-                                allDay = event.allDay,
-                                alerts = alerts,
-                                alarm = alarm,
-                                addAsGoal = addAsGoal,
-                            ),
-                        )
-                        onDismiss()
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                ) { Text("Save") }
             }
         }
     }
+    FormSwitch("Put on my list", sameDay && addAsGoal, enabled = sameDay, onChange = onGoalChange)
+    if (!allDay) {
+        FormSwitch("Use alarm sound", sameDay && alarm, enabled = sameDay, onChange = onAlarmChange)
+    }
+}
+
+@Composable
+private fun EventActions(
+    enabled: Boolean,
+    date: LocalDate,
+    startAt: Long?,
+    alerts: Set<AdvanceAlert>,
+    repeats: Boolean,
+    now: Long,
+    onSave: () -> Unit,
+) {
+    val chosen = alerts.filter { startAt != null || !it.requiresTimed }
+    val next = Schedule.firstAlertOnDate(
+        chosen, date, startAt, AppPrefs.morningBriefingMinutes(LocalContext.current), ZoneId.systemDefault(), now,
+    )
+    val summary = when {
+        chosen.isEmpty() -> "No reminders"
+        repeats -> "Reminders repeat with this event"
+        next != null -> "Next reminder ${whenText(next)}"
+        else -> "No upcoming reminder. Choose a later date or alert."
+    }
+    ScheduleActions(
+        enabled = enabled,
+        summary = summary,
+        warning = chosen.isNotEmpty() && next == null && !repeats,
+        onSave = onSave,
+    )
 }
 
 private fun formatMinute(totalMinutes: Int): String =

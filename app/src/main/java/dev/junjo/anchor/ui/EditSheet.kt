@@ -1,7 +1,6 @@
 package dev.junjo.anchor.ui
 
 import android.view.HapticFeedbackConstants
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -32,7 +30,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -246,17 +243,7 @@ fun EditSheet(
             )
 
             if (allowSteps) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { stepsOn = !stepsOn }
-                        .padding(top = 10.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Checklist steps", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                    Spacer(Modifier.width(8.dp))
-                    Switch(checked = stepsOn, onCheckedChange = { stepsOn = it })
-                }
+                FormSwitch("Checklist steps", stepsOn) { stepsOn = it }
                 if (stepsOn) {
                     StepsEditor(
                         steps = steps,
@@ -269,32 +256,9 @@ fun EditSheet(
             }
 
             if (allowSpoiler) {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable {
-                            spoiler = !spoiler
-                            onSpoilerChange?.invoke(spoiler)
-                        }
-                        .padding(top = 8.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("Hide (private)", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "Masks on bubble, widget & lock screen. Or wrap words in ||secret||.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Switch(
-                        checked = spoiler,
-                        onCheckedChange = {
-                            spoiler = it
-                            onSpoilerChange?.invoke(it)
-                        },
-                    )
+                FormSwitch("Hide (private)", spoiler, "Masks on bubble, widget & lock screen. Or wrap words in ||secret||.") {
+                    spoiler = it
+                    onSpoilerChange?.invoke(it)
                 }
             }
 

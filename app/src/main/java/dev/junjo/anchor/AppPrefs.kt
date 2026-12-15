@@ -48,13 +48,14 @@ object AppPrefs {
         _hiddenCalendars.value = p.getStringSet(HIDDEN_CALENDAR_IDS, emptySet())
             ?.mapNotNull { it.toLongOrNull() }?.toSet().orEmpty()
         val savedDelay = if (p.contains(SNOOZE_MINUTES)) p.getInt(SNOOZE_MINUTES, 10) else p.getInt(READY_MINUTES, 10)
-        _snoozeMinutes.value = savedDelay.coerceIn(1, 240)
+        _snoozeMinutes.value = savedDelay.coerceIn(1, MAX_SNOOZE_MINUTES)
     }
 
-    /** Quick picks in the focus sheet, in minutes; "Other…" covers the rest. */
+    /** Quick picks in the focus sheet, in minutes. */
     val FOCUS_PRESETS = listOf(5, 15, 25, 45)
     val FOCUS_RANGE = 1..(23 * 60 + 59)
     val READY_CHOICES = listOf(2, 5, 10, 15, 30)
+    const val MAX_SNOOZE_MINUTES = 240
     val SNOOZE_PRESETS = listOf(5, 10, 15, 30)
 
     private fun prefs(ctx: Context) =
@@ -101,11 +102,11 @@ object AppPrefs {
     fun snoozeMinutes(ctx: Context): Int {
         val p = prefs(ctx)
         val raw = if (p.contains(SNOOZE_MINUTES)) p.getInt(SNOOZE_MINUTES, 10) else p.getInt(READY_MINUTES, 10)
-        return raw.coerceIn(1, 240)
+        return raw.coerceIn(1, MAX_SNOOZE_MINUTES)
     }
 
     fun setSnoozeMinutes(ctx: Context, minutes: Int) {
-        val clamped = minutes.coerceIn(1, 240)
+        val clamped = minutes.coerceIn(1, MAX_SNOOZE_MINUTES)
         prefs(ctx).edit {
             putInt(SNOOZE_MINUTES, clamped)
             putInt(READY_MINUTES, clamped)

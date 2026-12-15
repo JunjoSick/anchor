@@ -5,21 +5,16 @@ import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
@@ -35,7 +30,6 @@ import androidx.compose.material3.TimeInput
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.TimePickerSelectionMode
 import androidx.compose.material3.TimePickerState
-import androidx.compose.material3.ToggleButton
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,15 +50,14 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Reminder
+import dev.junjo.anchor.durationText
+import java.time.Instant
+import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
 
 /** "1 h 20" rather than "1 h 20 min", so any length fits in one button. */
 fun shortDuration(minutes: Int): String = when {
@@ -73,62 +66,59 @@ fun shortDuration(minutes: Int): String = when {
     else -> "${minutes / 60} h ${minutes % 60}"
 }
 
-/**
- * How long, as one connected row: a few common lengths, and a last button for any other (or a
- * specific clock time via [customLabel]). Whatever was picked shows in that button, so the choice
- * is always visible in one place.
- */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+/** A one-off is either relative to Save or the next occurrence of a clock time. */
+internal data class ReminderTime(val minutes: Int = 30, val clock: LocalTime? = null) : java.io.Serializable {
+    fun target(now: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault()): Long =
+        if (clock == null) now + minutes * 60_000L
+        else Reminder.nextOccurrence(clock.hour, clock.minute, Instant.ofEpochMilli(now).atZone(zone))
+
+    /** Snapshot the displayed minute when moving from a delay to a date or repeating clock. */
+    fun localTarget(now: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault()): LocalDateTime =
+        Instant.ofEpochMilli(target(now, zone)).atZone(zone).toLocalDateTime().withSecond(0).withNano(0)
+}
+
+private val reminderPresets = listOf(10, 30, 60, 120)
+
 @Composable
-fun DurationRow(
+internal fun ReminderTimePicker(time: ReminderTime, onChange: (ReminderTime) -> Unit) {
+    var picking by rememberSaveable { mutableStateOf(false) }
+    val now = rememberNow(active = true, periodMs = 60_000L)
+    val target = time.target(now)
+    if (picking) {
+        val displayed = Instant.ofEpochMilli(target).atZone(ZoneId.systemDefault())
+        RemindWhenDialog(
+            initialMinutes = time.minutes,
+            initialHour = time.clock?.hour ?: displayed.hour,
+            initialMinute = time.clock?.minute ?: displayed.minute,
+            defaultToClock = time.clock != null || time.minutes in reminderPresets,
+            onDismiss = { picking = false },
+            onPickClock = { h, m -> onChange(time.copy(clock = LocalTime.of(h, m))); picking = false },
+            onPickDuration = { onChange(ReminderTime(it)); picking = false },
+        )
+    }
+    Column(Modifier.fillMaxWidth()) {
+        PickerField(
+            label = if (time.clock == null) "In ${durationText(time.minutes)}" else "Reminder time",
+            value = whenText(target).replaceFirstChar { it.uppercase() },
+            icon = R.drawable.ic_schedule,
+            onClick = { picking = true },
+            action = "Change reminder time",
+        )
+        PickerShortcuts(reminderPresets, ::durationText) { onChange(ReminderTime(it)) }
+    }
+}
+
+@Composable
+internal fun DurationRow(
     presets: List<Int>,
     selected: Int,
     onSelect: (Int) -> Unit,
     onOther: () -> Unit,
-    modifier: Modifier = Modifier,
-    prefix: String = "",
-    customLabel: String? = null,
-    otherIcon: Int = R.drawable.ic_edit,
-    otherDescription: String = "Other length",
+    label: String = "Delay",
 ) {
-    val custom = customLabel != null || selected !in presets
-    val customText = customLabel ?: shortDuration(selected)
-    val count = presets.size + 1
-    Row(
-        modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
-    ) {
-        @Composable
-        fun Segment(index: Int, checked: Boolean, description: String, onClick: () -> Unit, content: @Composable () -> Unit) {
-            ToggleButton(
-                checked = checked,
-                onCheckedChange = { onClick() },
-                shapes = when (index) {
-                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                    count - 1 -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                },
-                contentPadding = PaddingValues(horizontal = 4.dp),
-                modifier = Modifier
-                    .weight(1f)
-                    .heightIn(min = 48.dp)
-                    .semantics { role = Role.RadioButton; contentDescription = description },
-            ) { content() }
-        }
-        presets.forEachIndexed { i, m ->
-            Segment(i, checked = customLabel == null && selected == m, description = "$prefix${shortDuration(m)}", onClick = { onSelect(m) }) {
-                Text(shortDuration(m), maxLines = 1, overflow = TextOverflow.Clip)
-            }
-        }
-        Segment(
-            count - 1,
-            checked = custom,
-            description = if (custom) "$customText, change" else otherDescription,
-            onClick = onOther,
-        ) {
-            if (custom) Text(customText, maxLines = 1, overflow = TextOverflow.Clip)
-            else Icon(painterResource(otherIcon), contentDescription = null, modifier = Modifier.size(18.dp))
-        }
+    Column(Modifier.fillMaxWidth()) {
+        PickerField(label, durationText(selected), R.drawable.ic_timer, onOther)
+        PickerShortcuts(presets, ::durationText, onSelect)
     }
 }
 
@@ -140,6 +130,7 @@ fun DurationDialog(
     initialMinutes: Int,
     onDismiss: () -> Unit,
     onPick: (minutes: Int) -> Unit,
+    maxMinutes: Int = 1439,
 ) {
     // A 24-hour time input doubles as an hours-and-minutes field: 0-23 h, 0-59 min.
     val input = rememberTimePickerState(
@@ -151,10 +142,15 @@ fun DurationDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
-        text = { Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { TimeInput(state = input) } },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
+                TimeInput(state = input)
+                if (total > maxMinutes) Text("Maximum delay is ${durationText(maxMinutes)}.", color = MaterialTheme.colorScheme.error)
+            }
+        },
         confirmButton = {
-            TextButton(onClick = { onPick(total) }, enabled = total > 0, shapes = ButtonDefaults.shapes()) {
-                Text(if (total > 0) shortDuration(total).let { "Set $it" } else "Set")
+            TextButton(onClick = { onPick(total) }, enabled = total in 1..maxMinutes, shapes = ButtonDefaults.shapes()) {
+                Text(if (total in 1..maxMinutes) "Set ${durationText(total)}" else "Set")
             }
         },
         dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("Cancel") } },
@@ -268,8 +264,10 @@ fun ClockTimeDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
     confirmLabel: String = "Set",
+    error: String? = null,
+    initialKeyboardMode: Boolean = false,
 ) {
-    var keyboardMode by rememberSaveable { mutableStateOf(false) }
+    var keyboardMode by rememberSaveable { mutableStateOf(initialKeyboardMode) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -288,10 +286,11 @@ fun ClockTimeDialog(
                     keyboardMode = keyboardMode,
                     onKeyboardModeChange = { keyboardMode = it },
                 )
+                if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm, shapes = ButtonDefaults.shapes()) { Text(confirmLabel) }
+            TextButton(onClick = onConfirm, enabled = error == null, shapes = ButtonDefaults.shapes()) { Text(confirmLabel) }
         },
         dismissButton = {
             TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("Cancel") }
@@ -314,6 +313,7 @@ fun RemindWhenDialog(
     onDismiss: () -> Unit,
     onPickClock: (hour: Int, minute: Int) -> Unit,
     onPickDuration: (minutes: Int) -> Unit,
+    title: String = "Remind me",
 ) {
     val ctx = LocalContext.current
     var byClock by rememberSaveable { mutableStateOf(defaultToClock) }
@@ -335,7 +335,7 @@ fun RemindWhenDialog(
         onDismissRequest = onDismiss,
         title = {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("Remind me", modifier = Modifier.weight(1f))
+                Text(title, modifier = Modifier.weight(1f))
                 if (byClock) {
                     TimePickerModeToggle(keyboardMode) { keyboardMode = !keyboardMode }
                 }
@@ -356,11 +356,14 @@ fun RemindWhenDialog(
                         selected = !byClock,
                         onClick = { byClock = false },
                         shape = SegmentedButtonDefaults.itemShape(1, 2),
-                    ) { Text("In…") }
+                    ) { Text("Delay") }
                 }
                 Spacer(Modifier.height(16.dp))
                 if (byClock) {
-                    val preview = whenText(Reminder.nextOccurrence(clockState.hour, clockState.minute))
+                    val now = rememberNow(active = true, periodMs = 60_000L)
+                    val preview = whenText(Reminder.nextOccurrence(
+                        clockState.hour, clockState.minute, Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()),
+                    ))
                     AdaptiveTimePicker(
                         state = clockState,
                         keyboardMode = keyboardMode,
@@ -387,7 +390,7 @@ fun RemindWhenDialog(
                     onClick = { onPickDuration(totalMinutes) },
                     enabled = totalMinutes > 0,
                     shapes = ButtonDefaults.shapes(),
-                ) { Text(if (totalMinutes > 0) "Set ${shortDuration(totalMinutes)}" else "Set") }
+                ) { Text(if (totalMinutes > 0) "Set ${durationText(totalMinutes)}" else "Set") }
             }
         },
         dismissButton = { TextButton(onClick = onDismiss, shapes = ButtonDefaults.shapes()) { Text("Cancel") } },

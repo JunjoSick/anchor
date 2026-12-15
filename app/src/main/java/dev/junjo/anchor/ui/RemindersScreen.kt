@@ -2,9 +2,11 @@ package dev.junjo.anchor.ui
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,7 +25,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -54,10 +56,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,9 +73,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.AppPrefs
-import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
-import dev.junjo.anchor.calendar.CalendarEvent
 import dev.junjo.anchor.calendar.DeviceCalendars
 import dev.junjo.anchor.calendar.DeviceEvent
 import dev.junjo.anchor.calendar.EventStore
@@ -94,6 +100,7 @@ enum class ScheduleTab { AGENDA, ROUTINES }
 
 private val AGENDA_DAY_FMT = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
 private val MONTH_FMT = DateTimeFormatter.ofPattern("MMMM yyyy", Locale.ENGLISH)
+private val SHORT_MONTH_FMT = DateTimeFormatter.ofPattern("MMM yyyy", Locale.ENGLISH)
 
 /**
  * Unified Schedule screen (evolving RemindersScreen in place):
@@ -146,18 +153,19 @@ fun RemindersScreen(
     val activeEvents = remember(allEvents) { EventStore.active(allEvents) }
     val alertKeys = remember(externalAlerts) { externalAlerts.map { it.key }.toSet() }
 
-    // Precompute which dates in the visible month have events (for clean subtle dots on the month strip).
-    val busyDates = remember(shownMonth, activeEvents, deviceEvents, visibleReminders) {
+    // The seven-day strip can span two months, even while browsing a different month.
+    val busyDates = remember(today, shownMonth, monthExpanded, activeEvents, deviceEvents, visibleReminders) {
+        val first = if (monthExpanded) shownMonth.atDay(1) else today
+        val last = if (monthExpanded) shownMonth.atEndOfMonth() else today.plusDays(6)
         buildSet {
-            val daysInMonth = shownMonth.lengthOfMonth()
-            for (day in 1..daysInMonth) {
-                val d = shownMonth.atDay(day)
-                if (activeEvents.any { Schedule.occursOn(it, d) }) add(d)
+            for (day in 0L..Schedule.daysBetween(first, last)) {
+                val date = first.plusDays(day)
+                if (activeEvents.any { Schedule.occursOn(it, date) }) add(date)
             }
-            deviceEvents.forEach { if (YearMonth.from(it.date) == shownMonth) add(it.date) }
+            deviceEvents.forEach { if (it.date in first..last) add(it.date) }
             visibleReminders.filter { it.once && it.enabled }.forEach { r ->
-                val d = java.time.Instant.ofEpochMilli(r.startAt).atZone(zone).toLocalDate()
-                if (YearMonth.from(d) == shownMonth) add(d)
+                val date = java.time.Instant.ofEpochMilli(r.startAt).atZone(zone).toLocalDate()
+                if (date in first..last) add(date)
             }
         }
     }
@@ -285,7 +293,10 @@ fun RemindersScreen(
                         selectedDate = selectedDate,
                         expanded = monthExpanded,
                         busyDates = busyDates,
-                        onToggleExpanded = { monthExpanded = !monthExpanded },
+                        onToggleExpanded = {
+                            if (!monthExpanded) monthIso = YearMonth.from(selectedDate ?: today).toString()
+                            monthExpanded = !monthExpanded
+                        },
                         onPrevMonth = { monthIso = shownMonth.minusMonths(1).toString() },
                         onNextMonth = { monthIso = shownMonth.plusMonths(1).toString() },
                         onPickDate = { picked ->
@@ -512,22 +523,45 @@ private fun CalendarJumperCard(
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = onToggleExpanded, shapes = ButtonDefaults.shapes()) {
-                    Text(month.format(MONTH_FMT), style = MaterialTheme.typography.titleMediumEmphasized)
+                TextButton(
+                    onClick = onToggleExpanded,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) {
+                    val displayed = if (expanded) month else YearMonth.from(today)
+                    val fullMonth = displayed.format(MONTH_FMT)
+                    val style = MaterialTheme.typography.titleMediumEmphasized
+                    val measurer = rememberTextMeasurer()
+                    BoxWithConstraints(Modifier.weight(1f)) {
+                        val fits = measurer.measure(fullMonth, style).size.width <= constraints.maxWidth
+                        Text(
+                            if (fits) fullMonth else displayed.format(SHORT_MONTH_FMT),
+                            style = style,
+                            modifier = Modifier.semantics { contentDescription = fullMonth },
+                        )
+                    }
+                    if (!expanded) Text("Month")
+                    Icon(
+                        painterResource(R.drawable.ic_expand_more),
+                        contentDescription = if (expanded) "Show next 7 days" else "Show month",
+                        modifier = Modifier.rotate(if (expanded) 180f else 0f),
+                    )
                 }
-                Spacer(Modifier.weight(1f))
                 if (selectedDate != null) {
-                    TextButton(onClick = onClearSelection, shapes = ButtonDefaults.shapes()) { Text("All") }
+                    TextButton(
+                        onClick = onClearSelection,
+                        shapes = ButtonDefaults.shapes(),
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                    ) { Text("All days") }
                 }
                 if (expanded) {
-                    IconButton(onClick = onPrevMonth, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(36.dp)) {
-                        Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = "Previous month", modifier = Modifier.size(18.dp))
+                    IconButton(onClick = onPrevMonth, shapes = IconButtonDefaults.shapes()) {
+                        Icon(painterResource(R.drawable.ic_chevron), contentDescription = "Previous month", modifier = Modifier.size(18.dp).rotate(180f))
                     }
-                    IconButton(onClick = onNextMonth, shapes = IconButtonDefaults.shapes(), modifier = Modifier.size(36.dp)) {
+                    IconButton(onClick = onNextMonth, shapes = IconButtonDefaults.shapes()) {
                         Icon(painterResource(R.drawable.ic_chevron), contentDescription = "Next month", modifier = Modifier.size(18.dp))
                     }
-                } else {
-                    TextButton(onClick = onToggleExpanded, shapes = ButtonDefaults.shapes()) { Text("Month") }
                 }
             }
 
@@ -549,7 +583,7 @@ private fun CalendarJumperCard(
                 }
             } else {
                 Row(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
-                    listOf("M", "T", "W", "T", "F", "S", "S").forEach { dow ->
+                    listOf("Mo", "Tu", "We", "Th", "Fr", "Sa", "Su").forEach { dow ->
                         Text(
                             dow,
                             style = MaterialTheme.typography.labelSmall,
@@ -601,20 +635,30 @@ private fun DayCell(
 ) {
     val bg = when {
         isSelected -> MaterialTheme.colorScheme.primary
-        isToday -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surfaceContainerLow
     }
     val fg = when {
         isSelected -> MaterialTheme.colorScheme.onPrimary
-        isToday -> MaterialTheme.colorScheme.onPrimaryContainer
+        isToday -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurface
     }
     Column(
         modifier
             .clip(RoundedCornerShape(14.dp))
             .background(bg)
-            .clickable(onClick = onClick)
+            .then(if (isToday && !isSelected) Modifier.border(1.dp, fg, RoundedCornerShape(14.dp)) else Modifier)
+            .semantics {
+                selected = isSelected
+                contentDescription = buildString {
+                    if (isToday) append("Today, ")
+                    append(date.format(AGENDA_DAY_FMT))
+                    if (hasDot) append(", has events or reminders")
+                }
+            }
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
             .padding(vertical = 6.dp),
+        verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (showDow) {

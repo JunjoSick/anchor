@@ -7,7 +7,6 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZoneId
-import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.time.temporal.ChronoUnit
@@ -467,6 +466,18 @@ object Schedule {
         }
         return WakeAlarmStatus.MissingOrLate(suggested.hour, suggested.minute)
     }
+
+    /** First pending reminder for this occurrence, including alerts on earlier dates. */
+    internal fun firstAlertOnDate(
+        alerts: Collection<AdvanceAlert>,
+        date: LocalDate,
+        startAt: Long?,
+        morningMinutes: Int,
+        zone: ZoneId,
+        now: Long,
+    ): Long? = alerts.mapNotNull {
+        alertTriggerTime(it, date, startAt, morningMinutes / 60, morningMinutes % 60, zone)
+    }.filter { it > now }.minOrNull()
 
     private fun alertTriggerTime(
         alert: AdvanceAlert,
