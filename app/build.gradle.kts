@@ -31,8 +31,8 @@ android {
         // Android 12: dynamic colours, exact-alarm permission model and modern widgets are all there.
         minSdk = 31
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.7.3"
+        versionCode = 18
+        versionName = "0.7.4"
     }
 
     signingConfigs {
