@@ -294,4 +294,68 @@ class ScheduleTest {
         )
         assertNull(Schedule.earliestTimedItem(onlyReminder))
     }
+
+    @Test fun overnightEventEndTimeCrossesMidnightCleanly() {
+        val dinner = CalendarEvent.new(
+            title = "Dinner",
+            date = LocalDate.of(2026, 12, 3),
+            startMinute = 22 * 60,
+            endMinute = 1 * 60,
+        )
+        assertTrue(dinner.endsNextDay)
+        assertEquals(60, dinner.endMinute)
+        assertEquals(ms("2026-12-03T22:00"), dinner.startAt(dinner.localDate, ROME))
+        assertEquals(ms("2026-12-04T01:00"), dinner.endAt(dinner.localDate, ROME))
+        assertEquals(dinner, CalendarEvent.fromJson(JSONObject(dinner.toJson().toString())))
+
+        // Same start and end minute is rejected (nulled out).
+        val zeroLen = CalendarEvent.new("Zero", LocalDate.of(2026, 12, 3), startMinute = 22 * 60, endMinute = 22 * 60)
+        assertNull(zeroLen.endMinute)
+        assertFalse(zeroLen.endsNextDay)
+
+        // Still active at 23:30 on start date in remainingToday!
+        val sched = Schedule.forDay(
+            date = dinner.localDate,
+            today = dinner.localDate,
+            localEvents = listOf(dinner),
+            deviceEvents = emptyList(),
+            reminders = emptyList(),
+            zone = ROME,
+            nowMs = ms("2026-12-03T23:30"),
+            includeRoutines = false,
+        )
+        assertEquals(1, Schedule.remainingToday(sched, ms("2026-12-03T23:30")).size)
+        assertEquals(ms("2026-12-04T01:00"), sched.items.single().effectiveEndAt())
+    }
+
+    @Test fun clockFormatUses24HourEverywhere() {
+        assertEquals("08:05", dev.junjo.anchor.clockTime(ms("2026-12-03T08:05"), ROME))
+        assertEquals("22:00", dev.junjo.anchor.clockTime(ms("2026-12-03T22:00"), ROME))
+        assertEquals("01:00", dev.junjo.anchor.clockTime(ms("2026-12-04T01:00"), ROME))
+        assertEquals("09:05", Reminder("r", "Meds", 9, 5, Reminder.ALL_DAYS, createdAt = 1, updatedAt = 1).timeText)
+        assertEquals("21:30", dev.junjo.anchor.clockTimeMinutes(21 * 60 + 30))
+        val gap = FreeGap(ms("2026-12-03T14:00"), ms("2026-12-03T16:15"))
+        assertEquals("2h 15m free · 14:00–16:15", Schedule.formatGap(gap, ROME))
+    }
+
+    @Test fun briefingsHandleEarlyAlarmJitterWithoutDroppingOrLooping() {
+        val target2100 = ms("2026-12-03T21:00")
+        // Delivered 30 s early by AlarmManager: still accepted as due!
+        assertTrue(Briefings.isDueAt(ms("2026-12-03T20:59:30"), target2100))
+        // More than 1 minute early: not yet due.
+        assertFalse(Briefings.isDueAt(ms("2026-12-03T20:58:00"), target2100))
+
+        // Rescheduling from the receiver with minLeadSeconds=120 jumps cleanly to tomorrow 21:00.
+        val earlyNow = at(ROME, "2026-12-03T20:59:30")
+        assertEquals(
+            ms("2026-12-04T21:00"),
+            Briefings.nextDailyRun(21 * 60, now = earlyNow, minLeadSeconds = 120L),
+        )
+        // Scheduling from Settings at 18:00 still targets today 21:00.
+        val afternoon = at(ROME, "2026-12-03T18:00")
+        assertEquals(
+            ms("2026-12-03T21:00"),
+            Briefings.nextDailyRun(21 * 60, now = afternoon, minLeadSeconds = 0L),
+        )
+    }
 }

@@ -1,6 +1,5 @@
 package dev.junjo.anchor.ui
 
-import android.text.format.DateFormat
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -46,7 +45,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -265,6 +263,7 @@ fun ClockTimeDialog(
     onConfirm: () -> Unit,
     confirmLabel: String = "Set",
     error: String? = null,
+    hint: String? = null,
     initialKeyboardMode: Boolean = false,
 ) {
     var keyboardMode by rememberSaveable { mutableStateOf(initialKeyboardMode) }
@@ -286,7 +285,11 @@ fun ClockTimeDialog(
                     keyboardMode = keyboardMode,
                     onKeyboardModeChange = { keyboardMode = it },
                 )
-                if (error != null) Text(error, color = MaterialTheme.colorScheme.error)
+                if (error != null) {
+                    Text(error, color = MaterialTheme.colorScheme.error)
+                } else if (hint != null) {
+                    Text(hint, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                }
             }
         },
         confirmButton = {
@@ -315,14 +318,13 @@ fun RemindWhenDialog(
     onPickDuration: (minutes: Int) -> Unit,
     title: String = "Remind me",
 ) {
-    val ctx = LocalContext.current
     var byClock by rememberSaveable { mutableStateOf(defaultToClock) }
     var keyboardMode by rememberSaveable { mutableStateOf(false) }
     val defaultClock = remember { LocalTime.now().plusHours(1).withMinute(0) }
     val clockState = rememberTimePickerState(
         initialHour = initialHour ?: defaultClock.hour,
         initialMinute = if (initialHour != null) initialMinute else defaultClock.minute,
-        is24Hour = DateFormat.is24HourFormat(ctx),
+        is24Hour = true,
     )
     val durationState = rememberTimePickerState(
         initialHour = (initialMinutes / 60).coerceIn(0, 23),

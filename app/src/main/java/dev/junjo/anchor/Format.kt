@@ -1,10 +1,13 @@
 package dev.junjo.anchor
 
 import java.time.Instant
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.util.Locale
+
+/** Canonical 24-hour wall-clock formatter used across the entire app (e.g. 08:00, 14:35, 01:00). */
+val CLOCK_24H: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
 /** 25:00, or 1:05:00 past an hour. Rounds up so a timer never shows 0:00 while still running. */
 fun formatDuration(ms: Long): String {
@@ -16,10 +19,22 @@ fun formatDuration(ms: Long): String {
     else String.format(Locale.ROOT, "%d:%02d", m, s)
 }
 
-/** A wall-clock time in the phone's own format, like 14:35 or 2:35 PM. */
-fun clockTime(epochMs: Long): String =
-    DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
-        .format(Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()))
+/** A 24-hour wall-clock time, like 08:00 or 14:35. */
+fun clockTime(epochMs: Long, zone: ZoneId = ZoneId.systemDefault()): String =
+    Instant.ofEpochMilli(epochMs).atZone(zone).toLocalTime().format(CLOCK_24H)
+
+/** Formats a [LocalTime] in 24-hour `HH:mm` format. */
+fun clockTime(time: LocalTime): String = time.format(CLOCK_24H)
+
+/** Formats an hour (`0..23`) and minute (`0..59`) in 24-hour `HH:mm` format. */
+fun clockTime(hour: Int, minute: Int): String =
+    LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59)).format(CLOCK_24H)
+
+/** Formats minutes since midnight (`0..1439`) in 24-hour `HH:mm` format. */
+fun clockTimeMinutes(totalMinutes: Int): String {
+    val clamped = totalMinutes.coerceIn(0, 23 * 60 + 59)
+    return clockTime(clamped / 60, clamped % 60)
+}
 
 fun minutesText(ms: Long): String = durationText(((ms + 30_000) / 60_000).toInt())
 

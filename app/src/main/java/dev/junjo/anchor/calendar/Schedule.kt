@@ -1,5 +1,6 @@
 package dev.junjo.anchor.calendar
 
+import dev.junjo.anchor.CLOCK_24H
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.reminders.Reminders
 import java.time.Instant
@@ -8,7 +9,6 @@ import java.time.LocalTime
 import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 
@@ -99,7 +99,7 @@ object Schedule {
     private const val OWN_ALARM_TOLERANCE_MS = 5_000L
 
     private val DAY_FMT = DateTimeFormatter.ofPattern("EEE d MMM", Locale.ENGLISH)
-    private val SHORT_TIME = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
+    private val SHORT_TIME = CLOCK_24H
 
     /** True when [event] has an occurrence on [date] (clamping monthly day 31 & Feb 29 cleanly). */
     fun occursOn(event: CalendarEvent, date: LocalDate): Boolean {

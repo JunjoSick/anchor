@@ -1,12 +1,12 @@
 package dev.junjo.anchor.data
 
+import dev.junjo.anchor.CLOCK_24H
 import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 
@@ -39,6 +39,10 @@ data class Todo(
     val later: Boolean = false,
     /** Whole-item privacy spoiler: masked as •••••• on public surfaces until ephemerally peeked. */
     val spoiler: Boolean = false,
+    /** Linked counters adjusted when this to-do is ticked done (reverted on undo / un-done). */
+    val counters: List<CounterLink> = emptyList(),
+    /** Set when this to-do was auto-created (or linked) to refill a low-stock [Counter]. */
+    val refillCounterId: String? = null,
 ) {
     val isActive: Boolean get() = !deleted && doneAt == null
 
@@ -99,6 +103,8 @@ data class Todo(
         if (!steps.isNullOrBlank()) put("steps", steps)
         if (later) put("later", true)
         if (spoiler) put("spoiler", true)
+        if (counters.isNotEmpty()) put("counters", CounterLink.listToJson(counters))
+        if (!refillCounterId.isNullOrBlank()) put("refillCounterId", refillCounterId)
     }
 
     companion object {
@@ -121,6 +127,10 @@ data class Todo(
             steps = if (o.has("steps") && !o.isNull("steps")) o.getString("steps").takeIf { it.isNotBlank() } else null,
             later = o.optBoolean("later", false),
             spoiler = o.optBoolean("spoiler", false),
+            counters = CounterLink.listFromJson(o.optJSONArray("counters")),
+            refillCounterId = if (o.has("refillCounterId") && !o.isNull("refillCounterId")) {
+                o.getString("refillCounterId").takeIf { it.isNotBlank() }
+            } else null,
         )
     }
 }
@@ -264,7 +274,7 @@ fun List<Todo>.doneToday(startOfDay: Long = startOfToday()): List<Todo> =
 fun sinceLabel(
     firedAt: Long,
     now: ZonedDateTime = ZonedDateTime.now(),
-    timeFormat: DateTimeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT),
+    timeFormat: DateTimeFormatter = CLOCK_24H,
 ): String {
     val fired = Instant.ofEpochMilli(firedAt).atZone(now.zone)
     val days = ChronoUnit.DAYS.between(fired.toLocalDate(), now.toLocalDate())

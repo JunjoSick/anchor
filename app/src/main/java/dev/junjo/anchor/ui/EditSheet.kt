@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Checklist
+import dev.junjo.anchor.data.CounterLink
 import dev.junjo.anchor.data.NoteLine
 
 /** One tonal action button inside [EditSheet] (e.g. Put first, Remind me…, In&Out). */
@@ -196,6 +197,9 @@ fun EditSheet(
     initialSpoiler: Boolean = false,
     allowSpoiler: Boolean = false,
     onSpoilerChange: ((Boolean) -> Unit)? = null,
+    initialCounters: List<CounterLink> = emptyList(),
+    allowCounters: Boolean = false,
+    onCountersChange: ((List<CounterLink>) -> Unit)? = null,
     extraActions: List<SheetAction> = emptyList(),
 ) {
     var text by rememberSaveable { mutableStateOf(initial) }
@@ -203,6 +207,7 @@ fun EditSheet(
     var steps by rememberSaveable { mutableStateOf(initialSteps.orEmpty()) }
     var pendingStep by rememberSaveable { mutableStateOf("") }
     var spoiler by rememberSaveable { mutableStateOf(initialSpoiler) }
+    var counters by remember(initialCounters) { mutableStateOf(initialCounters) }
 
     fun resolvedSteps(): String? {
         if (!allowSteps || !stepsOn) return null
@@ -260,6 +265,17 @@ fun EditSheet(
                     spoiler = it
                     onSpoilerChange?.invoke(it)
                 }
+            }
+
+            if (allowCounters) {
+                CounterLinksSection(
+                    links = counters,
+                    onLinksChange = { next ->
+                        counters = next
+                        onCountersChange?.invoke(next)
+                    },
+                    allowSkipToday = true,
+                )
             }
 
             if (extraActions.isNotEmpty()) {

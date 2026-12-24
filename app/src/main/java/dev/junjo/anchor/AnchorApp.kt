@@ -6,6 +6,7 @@ import dev.junjo.anchor.calendar.Briefings
 import dev.junjo.anchor.calendar.CalendarAlerts
 import dev.junjo.anchor.calendar.CalendarChangeJobService
 import dev.junjo.anchor.calendar.EventStore
+import dev.junjo.anchor.data.CounterStore
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.NoteStore
 import dev.junjo.anchor.data.ReminderStore
@@ -28,6 +29,7 @@ class AnchorApp : Application() {
         Notifications.createChannels(this)
         AppPrefs.init(this)
         TodoStore.init(this)
+        CounterStore.init(this)
         FocusTimer.init(this)
         FocusTimer.catchUp()
         Trips.init(this)
@@ -40,10 +42,10 @@ class AnchorApp : Application() {
         // Cheap, and makes sure no reminder or event alert is ever left without its alarm.
         Reminders.scheduleAll(this)
         CalendarAlerts.scheduleAll(this)
-        Briefings.scheduleEvening(this)
+        Briefings.scheduleAll(this)
         // Keep CalendarContract & JobScheduler IPC off the cold-start main thread.
         scope.launch(Dispatchers.IO) {
-            Briefings.evaluateEvening(this@AnchorApp)
+            Briefings.evaluateAll(this@AnchorApp)
             DayRollover.scheduleNow(this@AnchorApp, force = true)
             CalendarChangeJobService.sync(this@AnchorApp)
             Widgets.refreshOnUpgradeIfNeeded(this@AnchorApp)

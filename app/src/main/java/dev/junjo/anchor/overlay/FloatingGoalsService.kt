@@ -18,6 +18,8 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.graphics.lerp
@@ -51,6 +53,8 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -81,6 +85,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -122,9 +127,13 @@ import dev.junjo.anchor.anchor.UsageTracker
 import dev.junjo.anchor.calendar.Briefings
 import dev.junjo.anchor.calendar.TomorrowPill
 import dev.junjo.anchor.calendar.TomorrowStopCard
+import dev.junjo.anchor.data.Counter
+import dev.junjo.anchor.data.CounterStore
+import dev.junjo.anchor.data.CounterTransitions
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
+import dev.junjo.anchor.data.activeCounters
 import dev.junjo.anchor.data.whenever
 import dev.junjo.anchor.formatDuration
 import dev.junjo.anchor.notify.GoalsNotification
@@ -144,6 +153,7 @@ import dev.junjo.anchor.trip.flashThreeTimes
 import dev.junjo.anchor.ui.AnchorTheme
 import dev.junjo.anchor.ui.TimerDisc
 import dev.junjo.anchor.ui.segmentShape
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
@@ -249,8 +259,8 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
     private fun observeReminderNudges() {
         lifecycleScope.launch {
             var wasNudging = false
-            Reminders.activeNudge.collect { activeNudge ->
-                val nudging = activeNudge != null
+            Reminders.activeNudges.collect { activeNudges ->
+                val nudging = activeNudges.isNotEmpty()
                 if (nudging && !wasNudging && dock != Dock.NONE) {
                     animator?.cancel()
                     revealPending = false
@@ -652,6 +662,9 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         } else {
             Reminders.restoreNudges(this, fireOverdue = true)
             Reminders.consumePendingNudgeFlash()
+            lifecycleScope.launch(Dispatchers.IO) {
+                Briefings.evaluateAll(this@FloatingGoalsService)
+            }
         }
         lifecycleRegistry.currentState = if (screenOn) Lifecycle.State.RESUMED else Lifecycle.State.CREATED
     }
@@ -806,11 +819,11 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                         onTuck = { tuck(if (leftX() + width() / 2 > screenWidth() / 2) Dock.RIGHT else Dock.LEFT) },
                         onNudgeSnooze = {
                             val mins = AppPrefs.snoozeMinutes(this@FloatingGoalsService)
-                            val prev = Reminders.snoozeActiveNudge(this@FloatingGoalsService, mins)
+                            val prev = Reminders.snoozeActiveNudges(this@FloatingGoalsService, mins)
                             showList(false)
-                            if (prev != null) {
+                            if (prev.isNotEmpty()) {
                                 showBubbleToast("Snoozed ${compactMinutes(mins)}") {
-                                    Reminders.restoreSnoozedNudge(this@FloatingGoalsService, prev)
+                                    Reminders.restoreSnoozedNudges(this@FloatingGoalsService, prev)
                                 }
                             }
                         },
@@ -960,7 +973,7 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         params.y = clampY(startY + dy.toInt(), height())
         val blockTuck = Trips.isActive ||
             (Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) ||
-            Reminders.activeNudge.value != null ||
+            Reminders.hasActiveNudge ||
             Briefings.isPending
         if (dock == Dock.NONE) {
             if (blockTuck) {
@@ -1003,7 +1016,7 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
         val centre = left + w / 2
         val canTuck = !Trips.isActive &&
             !(Anchors.isActive && Anchors.state.value.phase != AnchorPhase.ON_APP) &&
-            Reminders.activeNudge.value == null &&
+            !Reminders.hasActiveNudge &&
             !Briefings.isPending
         when {
             canTuck && left < -w * 0.25f -> tuck(Dock.LEFT)
@@ -1166,13 +1179,16 @@ private fun Bubble(
     onTripCancel: () -> Unit,
 ) {
     val todos by TodoStore.todos.collectAsState()
+    val counters by CounterStore.counters.collectAsState()
+    val countersById = remember(counters) { counters.activeCounters().associateBy { it.id } }
     val timer by FocusTimer.state.collectAsState()
     val trip by Trips.state.collectAsState()
     val tripFlash by Trips.flashSerial.collectAsState()
     val anchor by Anchors.state.collectAsState()
     val anchorFlash by Anchors.flashSerial.collectAsState()
     val anchorToast by Anchors.toast.collectAsState()
-    val reminderNudge by Reminders.activeNudge.collectAsState()
+    val reminderNudges by Reminders.activeNudges.collectAsState()
+    val hasReminderNudge = reminderNudges.isNotEmpty()
     val nudgeFlash by Reminders.nudgeFlashSerial.collectAsState()
     val tomorrowPending by Briefings.tomorrowPending.collectAsState()
     val nudge by AppPrefs.bubbleNudgeFlow.collectAsState()
@@ -1233,14 +1249,12 @@ private fun Bubble(
                 }
             }
         }
-        reminderNudge != null && !expanded -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            reminderNudge?.let { currentNudge ->
-                NudgePill(
-                    nudge = currentNudge,
-                    flashSerial = nudgeFlash,
-                    touch = Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
-                )
-            }
+        hasReminderNudge && !expanded -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            NudgePill(
+                nudges = reminderNudges,
+                flashSerial = nudgeFlash,
+                touch = Modifier.bubbleDrag(gestures, onTap = { onExpand(true) }, onLongPress = onQuickAnchor),
+            )
             bubbleToast?.let { BubbleToastBar(it, onDismiss = onDismissToast) }
         }
         tomorrowPending != null && !expanded -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1252,7 +1266,7 @@ private fun Bubble(
             }
             bubbleToast?.let { BubbleToastBar(it, onDismiss = onDismissToast) }
         }
-        anchor.isActive && !showTodoOverAnchor && reminderNudge == null && dock == Dock.NONE -> {
+        anchor.isActive && !showTodoOverAnchor && !hasReminderNudge && dock == Dock.NONE -> {
             Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (expanded) {
                     AnchorMenu(
@@ -1302,9 +1316,10 @@ private fun Bubble(
             ExpandedList(
                 active = active,
                 whenever = whenever,
+                countersById = countersById,
                 timer = timer,
                 maxHeight = maxListHeight,
-                nudgeActive = reminderNudge != null,
+                nudgeActive = hasReminderNudge,
                 snoozeMinutes = snoozeMinutes,
                 revealedIds = revealedIds,
                 bubbleToast = bubbleToast,
@@ -1316,7 +1331,7 @@ private fun Bubble(
                 onAdd = onAdd,
                 onQuickAnchor = onQuickAnchor,
                 onOpenApp = onOpenApp,
-                onTuck = if (reminderNudge != null) onNudgeSnooze else onTuck,
+                onTuck = if (hasReminderNudge) onNudgeSnooze else onTuck,
             )
         }
         else -> Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1330,18 +1345,36 @@ private fun Bubble(
     }
 }
 
-/** Untuckable warm flashing pill shown when an opted-in reminder (#4) hasn't been ticked Done yet. */
+/** How long each sticky reminder stays shown before cycling when multiple are active simultaneously. */
+private const val STICKY_CYCLE_INTERVAL_MS = 4_500L
+
+/** Untuckable warm flashing pill shown when one or more opted-in reminders (#4) haven't been ticked Done yet. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun NudgePill(
-    nudge: ActiveReminderNudge,
+    nudges: List<ActiveReminderNudge>,
     flashSerial: Int,
     touch: Modifier,
 ) {
+    if (nudges.isEmpty()) return
     val pulse = remember { Animatable(0f) }
     LaunchedEffect(flashSerial) {
         if (flashSerial > 0) pulse.flashThreeTimes()
     }
+    var index by remember(nudges.first().reminderId, nudges.size) { mutableIntStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(nudges.size, nudges.first().reminderId, lifecycle) {
+        if (nudges.size <= 1) return@LaunchedEffect
+        // Pause cycling completely while screen is off (lifecycle drops below RESUMED).
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(STICKY_CYCLE_INTERVAL_MS)
+                index = Reminders.nextCycleIndex(index, nudges.size)
+            }
+        }
+    }
+    val shownIdx = index.coerceIn(0, nudges.lastIndex)
+    val current = nudges[shownIdx]
     val baseBg = MaterialTheme.colorScheme.tertiaryContainer
     val baseFg = MaterialTheme.colorScheme.onTertiaryContainer
     Surface(
@@ -1357,13 +1390,30 @@ private fun NudgePill(
         ) {
             Icon(painterResource(R.drawable.ic_bell_ring), contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
-            Text(
-                nudge.label,
-                style = MaterialTheme.typography.titleSmallEmphasized,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 200.dp),
-            )
+            AnimatedContent(
+                targetState = current,
+                transitionSpec = {
+                    (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 2 }) togetherWith
+                        (fadeOut(tween(180)) + slideOutVertically(tween(180)) { -it / 2 })
+                },
+                label = "sticky-reminder-cycle",
+            ) { item ->
+                Text(
+                    item.label,
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 200.dp),
+                )
+            }
+            if (nudges.size > 1) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "${shownIdx + 1}/${nudges.size}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = lerp(baseFg, MaterialTheme.colorScheme.onError, pulse.value).copy(alpha = 0.78f),
+                )
+            }
         }
     }
 }
@@ -1568,6 +1618,7 @@ private fun compactMinutes(minutes: Int): String = when {
 private fun ExpandedList(
     active: List<Todo>,
     whenever: List<Todo>,
+    countersById: Map<String, Counter>,
     timer: FocusTimer.State,
     maxHeight: Dp,
     nudgeActive: Boolean,
@@ -1747,6 +1798,7 @@ private fun ExpandedList(
                         val isRevealed = todo.id in revealedIds
                         BubbleTodoRow(
                             todo = todo,
+                            countersById = countersById,
                             shape = segmentShape(i, active.size),
                             isWhenever = false,
                             isRevealed = isRevealed,
@@ -1818,6 +1870,7 @@ private fun ExpandedList(
                             val isRevealed = todo.id in revealedIds
                             BubbleTodoRow(
                                 todo = todo,
+                                countersById = countersById,
                                 shape = segmentShape(i, whenever.size),
                                 isWhenever = true,
                                 isRevealed = isRevealed,
@@ -1885,10 +1938,11 @@ private fun ExpandedList(
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 private fun BubbleTodoRow(
     todo: Todo,
+    countersById: Map<String, Counter>,
     shape: androidx.compose.ui.graphics.Shape,
     isWhenever: Boolean,
     isRevealed: Boolean,
@@ -1902,6 +1956,21 @@ private fun BubbleTodoRow(
     val isMasked = todo.isMaskedByDefault && !isRevealed
     val items = remember(todo.steps) { todo.checklistItems }
     val progress = remember(todo.steps) { todo.stepsProgress }
+    val validLinks = remember(todo.counters, countersById) {
+        todo.counters.filter { it.counterId in countersById }
+    }
+    val refillCounter = todo.refillCounterId?.let { countersById[it] }
+    val counterSummary = remember(validLinks, countersById, isRevealed, refillCounter) {
+        when {
+            validLinks.isNotEmpty() -> validLinks.joinToString(" · ") { link ->
+                val c = countersById[link.counterId]!!
+                val label = c.displayName(revealed = isRevealed)
+                if (link.skipped) "$label skip" else "$label ${c.count}"
+            }
+            refillCounter != null -> "${refillCounter.countLabel()} left"
+            else -> null
+        }
+    }
     Surface(
         shape = shape,
         color = if (isWhenever) MaterialTheme.colorScheme.surfaceContainer else MaterialTheme.colorScheme.surfaceContainerLowest,
@@ -1919,8 +1988,11 @@ private fun BubbleTodoRow(
                         .clip(CircleShape)
                         .clickable {
                             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                            TodoStore.setDone(todo.id, true)
-                            onToast("Done ✓") { TodoStore.setDone(todo.id, false) }
+                            val changes = TodoStore.setDone(todo.id, true)
+                            val summary = CounterTransitions.formatSummary(changes, revealed = false)
+                            onToast(if (summary != null) "Done · $summary" else "Done ✓") {
+                                TodoStore.setDone(todo.id, false)
+                            }
                         },
                     contentAlignment = Alignment.Center,
                 ) {
@@ -1963,11 +2035,19 @@ private fun BubbleTodoRow(
                         maxLines = if (isExpanded) Int.MAX_VALUE else 2,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (!isMasked && progress != null) {
+                    val meta = if (!isMasked) listOfNotNull(
+                        progress?.let { "$it done" },
+                        counterSummary,
+                    ).joinToString(" · ").takeIf { it.isNotEmpty() } else null
+                    if (meta != null) {
                         Text(
-                            "$progress done",
+                            meta,
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (validLinks.any { !it.skipped && countersById[it.counterId]?.isLow == true } || refillCounter?.isLow == true) {
+                                MaterialTheme.colorScheme.error
+                            } else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -2018,6 +2098,78 @@ private fun BubbleTodoRow(
                                 textDecoration = if (step.checked) TextDecoration.LineThrough else TextDecoration.None,
                             )
                         }
+                    }
+                }
+            }
+            if (!isMasked && isExpanded && validLinks.isNotEmpty()) {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(start = 36.dp, end = 8.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    validLinks.forEach { link ->
+                        val c = countersById[link.counterId] ?: return@forEach
+                        val skipped = link.skipped
+                        val low = !skipped && c.isLow
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = when {
+                                skipped -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                low -> MaterialTheme.colorScheme.errorContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            contentColor = when {
+                                skipped -> MaterialTheme.colorScheme.onSurfaceVariant
+                                low -> MaterialTheme.colorScheme.onErrorContainer
+                                else -> MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable {
+                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    TodoStore.toggleCounterSkip(todo.id, link.counterId)
+                                },
+                        ) {
+                            Text(
+                                if (skipped) "${c.displayName(isRevealed)} · skip"
+                                else "${c.displayName(isRevealed)} ${c.deltaLabel(link.delta)} · ${c.count}",
+                                style = MaterialTheme.typography.labelSmall,
+                                textDecoration = if (skipped) TextDecoration.LineThrough else TextDecoration.None,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (!isMasked && isExpanded && refillCounter != null && refillCounter.refillAmount != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 36.dp, end = 8.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.Start,
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable {
+                                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                val change = CounterStore.refill(refillCounter.id)
+                                if (change != null) {
+                                    onToast("Refilled → ${change.after.count}") {
+                                        CounterStore.adjust(refillCounter.id, -change.actualDelta, isUndo = true)
+                                        TodoStore.setDone(todo.id, false)
+                                    }
+                                }
+                            },
+                    ) {
+                        Text(
+                            "+${refillCounter.refillAmount} Refill",
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
                     }
                 }
             }

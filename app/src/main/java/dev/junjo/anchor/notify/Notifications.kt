@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
 import android.media.RingtoneManager
+import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import dev.junjo.anchor.MainActivity
 
@@ -25,6 +26,7 @@ object Notifications {
     const val CH_REMINDER_ALARM = "reminder_alarms"
     const val CH_TRIP_HALFWAY = "trip_halfway"
     const val CH_TRIP_STOP = "trip_stop"
+    const val CH_MORNING = "morning_briefing"
     const val CH_TOMORROW = "tomorrow_briefing"
 
     const val ID_GOALS = 1
@@ -33,6 +35,7 @@ object Notifications {
     const val ID_DONE = 4
     const val ID_TRIP_ALERT = 5
     const val ID_TOMORROW = 6
+    const val ID_MORNING = 7
 
     fun createChannels(ctx: Context) {
         // Goal list and running timer: default importance so they show on the lock screen
@@ -86,9 +89,13 @@ object Notifications {
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
 
-        ctx.getSystemService(NotificationManager::class.java).createNotificationChannels(
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+        val goalsChannel = quiet(CH_GOALS, "To-do list", "Your current to-dos, kept in the shade and on the lock screen").apply {
+            if (nm.isNotificationPolicyAccessGranted) setBypassDnd(true)
+        }
+        nm.createNotificationChannels(
             listOf(
-                quiet(CH_GOALS, "To-do list", "Your current to-dos, kept in the shade and on the lock screen"),
+                goalsChannel,
                 quiet(CH_TIMER, "Running timer", "The countdown while a timer runs"),
                 cue,
                 done,
@@ -99,9 +106,44 @@ object Notifications {
                 ringing(CH_REMINDER_ALARM, "Reminder alarms", "Reminders set to ring like an alarm, until you tap Done or Snooze"),
                 tripChannel(CH_TRIP_HALFWAY, "In&Out halfway", "Short cue halfway through an In&Out trip"),
                 tripChannel(CH_TRIP_STOP, "In&Out time's up", "Cue when an In&Out trip finishes"),
-                quiet(CH_TOMORROW, "Tomorrow briefing", "Silent lock-screen summary of tomorrow's earliest commitment"),
+                quiet(CH_MORNING, "Morning briefing", "Quiet daily summary of today's schedule, to-dos, and low counters"),
+                quiet(CH_TOMORROW, "Evening briefing", "Quiet evening check of tomorrow's schedule and wake-up alarm"),
             ),
         )
+    }
+
+    /** True when the permanent To-do list channel is allowed to override Do Not Disturb. */
+    fun goalsBypassDnd(ctx: Context): Boolean =
+        ctx.getSystemService(NotificationManager::class.java)
+            ?.getNotificationChannel(CH_GOALS)
+            ?.canBypassDnd() == true
+
+    /** Applies bypass-DND programmatically on the To-do channel whenever policy access is granted. */
+    fun syncGoalsChannelDnd(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java) ?: return
+        if (!nm.isNotificationPolicyAccessGranted) return
+        val existing = nm.getNotificationChannel(CH_GOALS) ?: return
+        if (!existing.canBypassDnd()) {
+            existing.setBypassDnd(true)
+            nm.createNotificationChannel(existing)
+        }
+    }
+
+    /** Opens system channel settings straight to "To-do list" so the user can flip Override DND in 1 tap. */
+    fun openGoalsChannelSettings(ctx: Context) {
+        val intent = Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+            .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+            .putExtra(Settings.EXTRA_CHANNEL_ID, CH_GOALS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { ctx.startActivity(intent) }.onFailure {
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                )
+            }
+        }
     }
 
     fun canPost(ctx: Context) = NotificationManagerCompat.from(ctx).areNotificationsEnabled()

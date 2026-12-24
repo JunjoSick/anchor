@@ -12,7 +12,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
-import android.text.format.DateFormat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
@@ -65,6 +64,7 @@ import dev.junjo.anchor.AppPrefs
 import dev.junjo.anchor.NoteTileService
 import dev.junjo.anchor.QuickAddTileService
 import dev.junjo.anchor.R
+import dev.junjo.anchor.clockTimeMinutes
 import dev.junjo.anchor.durationText
 import dev.junjo.anchor.TripTileService
 import dev.junjo.anchor.anchor.Anchors
@@ -82,9 +82,6 @@ import dev.junjo.anchor.widget.Widgets
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.time.LocalTime
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 private class SetupItem(val title: String, val why: String, val button: String, val fix: () -> Unit)
 
@@ -168,6 +165,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     var goalsNotification by remember { mutableStateOf(AppPrefs.goalsNotification(ctx)) }
+    val goalsBypassDnd = remember(refresh) { Notifications.goalsBypassDnd(ctx) }
     var bubble by remember(refresh) { mutableStateOf(FloatingGoals.isOn(ctx)) }
     var bubbleNudge by remember { mutableStateOf(AppPrefs.bubbleNudge(ctx)) }
     val usageAccess = remember(refresh) { UsageTracker.hasPermission(ctx) }
@@ -196,7 +194,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         if (calendarGranted) {
             CalendarChangeJobService.sync(ctx)
             Widgets.refresh(ctx, scheduleBoundary = true)
-            scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
+            scope.launch(Dispatchers.IO) { Briefings.evaluateAll(ctx) }
         }
     }
 
@@ -251,7 +249,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
         val tp = rememberTimePickerState(
             initialHour = (cur / 60).coerceIn(0, 23),
             initialMinute = cur % 60,
-            is24Hour = DateFormat.is24HourFormat(ctx),
+            is24Hour = true,
         )
         ClockTimeDialog(
             title = if (which == "morning") "Morning briefing" else "Evening check",
@@ -263,6 +261,8 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                     morningMins = m
                     AppPrefs.setMorningBriefingMinutes(ctx, m)
                     CalendarAlerts.scheduleAll(ctx)
+                    Briefings.scheduleMorning(ctx)
+                    scope.launch(Dispatchers.IO) { Briefings.evaluateMorning(ctx) }
                 } else {
                     eveningMins = m
                     AppPrefs.setEveningBriefingMinutes(ctx, m)
@@ -310,11 +310,13 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.padding(start = 8.dp, bottom = 8.dp),
         )
+        val alwaysCount = if (goalsNotification || bubble) 7 else 6
+        var idx = 0
         SettingRow(
             title = "Floating bubble",
             about = "A small pill over every app with your top to-do, or the countdown while a timer runs. Tap it for your list; drag it anywhere, or push it off the side to tuck it into the edge. Long-press to 1-tap Anchor.",
             checked = bubble,
-            shape = segmentShape(0, 6),
+            shape = segmentShape(idx++, alwaysCount),
         ) {
             bubble = it
             if (it) FloatingGoals.enable(ctx) else FloatingGoals.disable(ctx)
@@ -324,7 +326,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Nudge tucked bubble",
             about = "Briefly flashes the tucked edge tab red every few minutes while you still have open to-dos.",
             checked = bubbleNudge,
-            shape = segmentShape(1, 6),
+            shape = segmentShape(idx++, alwaysCount),
         ) {
             bubbleNudge = it
             AppPrefs.setBubbleNudge(ctx, it)
@@ -334,10 +336,41 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "Your list in notifications",
             about = "Shows your list on the lock screen and lets you add a to-do from the notification shade.",
             checked = goalsNotification,
-            shape = segmentShape(2, 6),
+            shape = segmentShape(idx++, alwaysCount),
         ) {
             goalsNotification = it
             AppPrefs.setGoalsNotification(ctx, it)
+        }
+        if (goalsNotification || bubble) {
+            Spacer(Modifier.height(2.dp))
+            Surface(shape = segmentShape(idx++, alwaysCount), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    Modifier
+                        .clickable(role = Role.Button, onClickLabel = "Open notification channel settings") {
+                            Notifications.openGoalsChannelSettings(ctx)
+                        }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Stay visible in DND & Bedtime", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            if (goalsBypassDnd) {
+                                "Override Do Not Disturb is on. Silent alarm category keeps your list pinned through DND and Bedtime mode."
+                            } else {
+                                "Silent alarm category is on. Tap to enable “Override Do Not Disturb” on the To-do list channel so Android never hides it."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    FilledTonalButton(
+                        onClick = { Notifications.openGoalsChannelSettings(ctx) },
+                        shapes = ButtonDefaults.shapes(),
+                    ) { Text(if (goalsBypassDnd) "On" else "Allow") }
+                }
+            }
         }
         Spacer(Modifier.height(2.dp))
         SettingRow(
@@ -348,7 +381,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                 else -> "Needs Usage Access (100% local) to capture your current app and stop chain-hop drift. On Android 15+ sideloads, allow restricted settings in App info first if greyed out."
             },
             checked = antiDriftOn,
-            shape = segmentShape(3, 6),
+            shape = segmentShape(idx++, alwaysCount),
         ) { on ->
             if (on) {
                 AppPrefs.setAntiDrift(ctx, true)
@@ -364,10 +397,10 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
             title = "New to-dos at top",
             about = "Quick Add defaults to the ${if (newTodoAtTop) "top" else "bottom"} of Today. You can change it for each to-do.",
             checked = newTodoAtTop,
-            shape = segmentShape(4, 6),
+            shape = segmentShape(idx++, alwaysCount),
         ) { AppPrefs.setNewTodoAtTop(ctx, it) }
         Spacer(Modifier.height(2.dp))
-        Surface(shape = segmentShape(5, 6), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+        Surface(shape = segmentShape(idx, alwaysCount), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
             Row(
                 Modifier
                     .clickable(role = Role.Button, onClickLabel = "Change delay") { pickingSnooze = true }
@@ -436,7 +469,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                                 .toggleable(shown, role = Role.Switch) {
                                     AppPrefs.setCalendarVisible(ctx, cal.id, it)
                                     Widgets.refresh(ctx, scheduleBoundary = true)
-                                    scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(ctx) }
+                                    scope.launch(Dispatchers.IO) { Briefings.evaluateAll(ctx) }
                                 }
                                 .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -468,7 +501,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                 Column(Modifier.weight(1f)) {
                     Text("Morning briefing", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "See today’s events and upcoming reminders when you open Anchor.",
+                        "Quiet daily notification & Home card with today’s events, to-dos, and low counters.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -488,7 +521,7 @@ internal fun SettingsSection(refresh: Int, onShowSetup: () -> Unit, onMessage: (
                 Column(Modifier.weight(1f)) {
                     Text("Evening check", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "See tomorrow’s plans and check your wake-up alarm.",
+                        "Quiet evening notification, Home card & pill previewing tomorrow’s plans and wake-up alarm.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -580,5 +613,4 @@ private fun requestTile(ctx: Context, tile: Class<*>, label: Int, icon: Int) {
 }
 
 private fun formatBriefingTime(minutesSinceMidnight: Int): String =
-    LocalTime.of((minutesSinceMidnight / 60).coerceIn(0, 23), (minutesSinceMidnight % 60).coerceIn(0, 59))
-        .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+    clockTimeMinutes(minutesSinceMidnight)

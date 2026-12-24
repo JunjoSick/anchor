@@ -7,8 +7,10 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
@@ -16,6 +18,8 @@ import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -108,15 +112,22 @@ import dev.junjo.anchor.calendar.EventStore
 import dev.junjo.anchor.calendar.Schedule
 import dev.junjo.anchor.calendar.ScheduleItem
 import dev.junjo.anchor.calendar.ScheduleKind
+import dev.junjo.anchor.calendar.TomorrowPending
+import dev.junjo.anchor.calendar.WakeAlarmStatus
 import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.data.Checklist
+import dev.junjo.anchor.data.Counter
+import dev.junjo.anchor.data.CounterStore
+import dev.junjo.anchor.data.CounterTransitions
 import dev.junjo.anchor.data.NoteStore
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
+import dev.junjo.anchor.data.activeCounters
 import dev.junjo.anchor.data.doneToday
+import dev.junjo.anchor.data.lowStockCounters
 import dev.junjo.anchor.data.sinceLabel
 import dev.junjo.anchor.data.stale
 import dev.junjo.anchor.data.today
@@ -149,21 +160,27 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     val ctx = LocalContext.current
     val view = LocalView.current
     val todos by TodoStore.todos.collectAsStateWithLifecycle()
+    val allCounters by CounterStore.counters.collectAsStateWithLifecycle()
     val allNotes by NoteStore.notes.collectAsStateWithLifecycle()
     val allReminders by ReminderStore.reminders.collectAsStateWithLifecycle()
     val allEvents by EventStore.events.collectAsStateWithLifecycle()
     val hiddenCals by AppPrefs.hiddenCalendarsFlow.collectAsStateWithLifecycle()
     val timer by FocusTimer.state.collectAsStateWithLifecycle()
     val anchor by Anchors.state.collectAsStateWithLifecycle()
+    val tomorrowPending by Briefings.tomorrowPending.collectAsStateWithLifecycle()
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var editingTodoId by rememberSaveable { mutableStateOf<String?>(null) }
     var remindTodoId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingNoteId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingReminderId by rememberSaveable { mutableStateOf<String?>(null) }
     var editingEventId by rememberSaveable { mutableStateOf<String?>(null) }
+    var counterSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var editingCounterId by rememberSaveable { mutableStateOf<String?>(null) }
     var externalAlertTarget by remember { mutableStateOf<DeviceEvent?>(null) }
     var showDone by rememberSaveable { mutableStateOf(false) }
     var showWhenever by rememberSaveable { mutableStateOf(false) }
+    var showCounters by rememberSaveable { mutableStateOf(false) }
+    var autoExpandedLowCounters by rememberSaveable { mutableStateOf(false) }
     var todayAckSerial by rememberSaveable { mutableIntStateOf(0) }
     // Ephemeral in-memory spoiler peek set (0 disk IO, auto-clears on app-leave / screen-off).
     var revealedIds by remember { mutableStateOf(emptySet<String>()) }
@@ -175,6 +192,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     var resumes by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         resumes++
+        Notifications.syncGoalsChannelDnd(ctx)
         GoalsNotification.update(ctx)
         FloatingGoals.sync(ctx)
         CalendarChangeJobService.sync(ctx)
@@ -184,17 +202,25 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
         revealedIds = emptySet()
     }
     val zone = remember { ZoneId.systemDefault() }
-    val today = remember(resumes) { today() }
+    val nowTick = rememberNow(active = true, periodMs = 60_000L)
+    val today = remember(resumes, nowTick) { today() }
     val todayDate = remember(today) { LocalDate.now(zone) }
     val date = remember(today) { todayDate.format(DateTimeFormatter.ofPattern("EEE d MMM")) }
 
     var deviceEvents by remember { mutableStateOf<List<DeviceEvent>>(emptyList()) }
-    LaunchedEffect(resumes, hiddenCals) {
+    LaunchedEffect(resumes, hiddenCals, today) {
         val fetched = withContext(Dispatchers.IO) {
             DeviceCalendars.queryInstances(ctx, todayDate, todayDate.plusDays(7), zone)
         }
         deviceEvents = fetched
-        Briefings.evaluateEvening(ctx, prefetchedDeviceEvents = fetched)
+        withContext(Dispatchers.IO) {
+            Briefings.evaluateAll(ctx, prefetchedDeviceEvents = fetched)
+        }
+    }
+    LaunchedEffect(nowTick) {
+        withContext(Dispatchers.IO) {
+            Briefings.evaluateAll(ctx, prefetchedDeviceEvents = deviceEvents.takeIf { it.isNotEmpty() })
+        }
     }
 
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -218,8 +244,25 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
 
     fun complete(todo: Todo) {
         view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-        TodoStore.setDone(todo.id, true)
-        offerUndo(DONE_MESSAGES.random()) { TodoStore.setDone(todo.id, false) }
+        val changes = TodoStore.setDone(todo.id, true)
+        val summary = CounterTransitions.formatSummary(changes, revealed = true)
+        val refillCounter = todo.refillCounterId?.let { CounterStore.findActive(it) }
+        if (summary != null) {
+            offerUndo("Done · $summary") { TodoStore.setDone(todo.id, false) }
+        } else if (refillCounter != null && refillCounter.isLow && refillCounter.refillAmount != null) {
+            val amt = refillCounter.refillAmount
+            scope.launch {
+                snackbar.currentSnackbarData?.dismiss()
+                val res = snackbar.showSnackbar(
+                    "Done · Add +$amt to ${refillCounter.name}?",
+                    actionLabel = "+$amt",
+                    duration = SnackbarDuration.Short,
+                )
+                if (res == SnackbarResult.ActionPerformed) CounterStore.refill(refillCounter.id)
+            }
+        } else {
+            offerUndo(DONE_MESSAGES.random()) { TodoStore.setDone(todo.id, false) }
+        }
     }
 
     fun remove(todo: Todo) {
@@ -230,11 +273,22 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     // Derived lists are rebuilt only when the data behind them changes, not on every redraw.
     val active = remember(todos) { todos.active() }
     val allWhenever = remember(todos) { todos.whenever() }
+    val activeCounters = remember(allCounters) { allCounters.activeCounters() }
+    val countersById = remember(activeCounters) { activeCounters.associateBy { it.id } }
+    val lowCounters = remember(allCounters) { allCounters.lowStockCounters() }
+    LaunchedEffect(lowCounters.isNotEmpty()) {
+        if (lowCounters.isNotEmpty() && !autoExpandedLowCounters) {
+            showCounters = true
+            autoExpandedLowCounters = true
+        } else if (lowCounters.isEmpty()) {
+            autoExpandedLowCounters = false
+        }
+    }
     val stale = remember(todos, resumes) { todos.stale() }
     val staleIds = remember(stale) { stale.map { it.id }.toSet() }
     val current = remember(active, staleIds) { active.filterNot { it.id in staleIds } }
     val currentWhenever = remember(allWhenever, staleIds) { allWhenever.filterNot { it.id in staleIds } }
-    val nowMs = remember(resumes, allEvents, allReminders, deviceEvents) { System.currentTimeMillis() }
+    val nowMs = remember(resumes, nowTick, allEvents, allReminders, deviceEvents) { System.currentTimeMillis() }
     val todaySchedule = remember(todayDate, allEvents, deviceEvents, allReminders, nowMs) {
         Schedule.forDay(
             date = todayDate,
@@ -247,13 +301,19 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
             includeRoutines = true,
         )
     }
-    val remainingToday = remember(todaySchedule, nowMs) {
-        Schedule.remainingToday(todaySchedule, nowMs).filter { it.kind != ScheduleKind.ROUTINE }
+    val remainingAllToday = remember(todaySchedule, nowMs) {
+        Schedule.remainingToday(todaySchedule, nowMs)
+    }
+    val remainingToday = remember(remainingAllToday) {
+        remainingAllToday.filter { it.kind != ScheduleKind.ROUTINE }
+    }
+    val remainingRoutinesToday = remember(remainingAllToday) {
+        remainingAllToday.filter { it.kind == ScheduleKind.ROUTINE }
     }
     val imminent = remember(todaySchedule, nowMs) { Schedule.imminentItem(todaySchedule, nowMs) }
     val horizon = remember(todaySchedule) { todaySchedule.horizonHeadsUps.take(4) }
-    val showMorningBriefing = remember(todayDate, resumes, todayAckSerial, remainingToday, horizon) {
-        (remainingToday.isNotEmpty() || horizon.isNotEmpty()) && Briefings.shouldShowMorningCard(ctx, todayDate, nowMs, zone)
+    val showMorningBriefing = remember(todayDate, resumes, nowTick, todayAckSerial) {
+        Briefings.shouldShowMorningCard(ctx, todayDate, nowMs, zone)
     }
     val done = remember(todos, today) { todos.doneToday() }
     val notes = remember(allNotes) { allNotes.visible() }
@@ -694,10 +754,31 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
+            val evening = tomorrowPending
+            if (evening != null) {
+                item(key = "evening-tomorrow") {
+                    EveningTomorrowCard(
+                        pending = evening,
+                        modifier = Modifier.animateItem().padding(bottom = 14.dp),
+                        onOpenSchedule = onOpenReminders,
+                        onSetAlarm = { h, m, label -> Briefings.openSetWakeAlarm(ctx, h, m, label) },
+                        onCheckAlarms = { Briefings.openShowAlarms(ctx) },
+                        onPrepTodo = {
+                            Briefings.addPrepTodo(ctx)
+                            Briefings.acknowledgeTomorrow(ctx, evening.date)
+                        },
+                        onGotIt = { Briefings.acknowledgeTomorrow(ctx, evening.date) },
+                    )
+                }
+            }
+
             if (showMorningBriefing) {
                 item(key = "morning-today") {
                     MorningTodayCard(
                         todayItems = remainingToday,
+                        routineItems = remainingRoutinesToday,
+                        openTodoCount = active.size,
+                        lowCounters = lowCounters,
                         freeGap = todaySchedule.gaps.firstOrNull()?.let { Schedule.formatGap(it, zone) },
                         horizon = horizon.take(2),
                         modifier = Modifier.animateItem().padding(bottom = 14.dp),
@@ -708,7 +789,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                         },
                     )
                 }
-            } else if (imminent != null) {
+            } else if (evening == null && imminent != null) {
                 item(key = "imminent") {
                     ImminentStrip(
                         item = imminent,
@@ -719,7 +800,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
-            if (displayedCurrent.isEmpty() && currentWhenever.isEmpty() && stale.isEmpty() && remainingToday.isEmpty() && horizon.isEmpty() && notes.isEmpty()) {
+            if (displayedCurrent.isEmpty() && currentWhenever.isEmpty() && stale.isEmpty() && remainingToday.isEmpty() && horizon.isEmpty() && notes.isEmpty() && activeCounters.isEmpty()) {
                 item(key = "empty") { EmptyState(Modifier.animateItem()) }
             }
 
@@ -739,6 +820,7 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
                 TodoRow(
                     todo = todo,
+                    countersById = countersById,
                     revealed = isRevealed,
                     refresh = resumes,
                     shape = segmentShape(i, displayedCurrent.size),
@@ -756,8 +838,35 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                         val res = TodoStore.toggleStep(todo.id, stepIdx)
                         if (res?.completedParent == true) {
                             view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
-                            offerUndo(DONE_MESSAGES.random()) {
+                            val summary = CounterTransitions.formatSummary(res.counterChanges, revealed = true)
+                            offerUndo(if (summary != null) "Done · $summary" else DONE_MESSAGES.random()) {
                                 TodoStore.restoreSteps(todo.id, res.previousSteps, markActive = true)
+                            }
+                        }
+                    },
+                    onToggleCounterSkip = { counterId ->
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        TodoStore.toggleCounterSkip(todo.id, counterId)
+                    },
+                    onCycleCounterDelta = { counterId, currentDelta ->
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        val next = when {
+                            currentDelta == -1 -> -2
+                            currentDelta == -2 -> -3
+                            currentDelta < -2 -> -1
+                            currentDelta == 1 -> 2
+                            currentDelta == 2 -> 3
+                            else -> 1
+                        }
+                        TodoStore.setCounterDelta(todo.id, counterId, next)
+                    },
+                    onRefillCounter = { counterId ->
+                        view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                        val change = CounterStore.refill(counterId)
+                        if (change != null) {
+                            offerUndo("Refilled ${change.after.name} → ${change.after.count}") {
+                                CounterStore.adjust(counterId, -change.actualDelta, isUndo = true)
+                                TodoStore.setDone(todo.id, false)
                             }
                         }
                     },
@@ -879,6 +988,62 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 }
             }
 
+            if (activeCounters.isNotEmpty()) {
+                val headerLabel = when {
+                    lowCounters.isNotEmpty() -> {
+                        val first = lowCounters.first()
+                        val extra = if (lowCounters.size > 1) " +${lowCounters.size - 1}" else ""
+                        "Counters · ${lowCounters.size} low (${first.name} ${first.count}$extra)"
+                    }
+                    !showCounters -> {
+                        val preview = activeCounters.take(2).joinToString(" · ") { "${it.name} ${it.count}" }
+                        "Counters · $preview"
+                    }
+                    else -> "Counters · ${activeCounters.size}"
+                }
+                item(key = "counters-header") {
+                    Row(Modifier.fillMaxWidth().animateItem(), verticalAlignment = Alignment.CenterVertically) {
+                        SectionHeader(
+                            headerLabel,
+                            Modifier.weight(1f),
+                            expanded = showCounters,
+                            onClick = { showCounters = !showCounters },
+                        )
+                        if (showCounters) {
+                            TextButton(
+                                onClick = { editingCounterId = null; counterSheetOpen = true },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier.padding(top = 14.dp),
+                            ) { Text("+ Counter") }
+                        }
+                    }
+                }
+                if (showCounters) {
+                    itemsIndexed(activeCounters, key = { _, c -> "home-counter-${c.id}" }) { i, counter ->
+                        CounterRowCard(
+                            counter = counter,
+                            shape = segmentShape(i, activeCounters.size),
+                            modifier = Modifier.animateItem(),
+                            onEdit = { editingCounterId = counter.id; counterSheetOpen = true },
+                            onAdjust = { delta ->
+                                val change = CounterStore.adjust(counter.id, delta) ?: return@CounterRowCard
+                                if (change.actualDelta != 0) {
+                                    offerUndo("${counter.name}: ${change.before.count} → ${change.after.count}") {
+                                        CounterStore.adjust(counter.id, -change.actualDelta, isUndo = true)
+                                    }
+                                }
+                            },
+                            onRefill = {
+                                val change = CounterStore.refill(counter.id) ?: return@CounterRowCard
+                                offerUndo("Refilled ${counter.name} → ${change.after.count}") {
+                                    CounterStore.adjust(counter.id, -change.actualDelta, isUndo = true)
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+
             if (notes.isNotEmpty()) {
                 item(key = "notes-header") {
                     Row(
@@ -913,9 +1078,19 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                     itemsIndexed(done, key = { _, t -> t.id }) { i, todo ->
                         DoneRow(
                             todo,
+                            countersById = countersById,
                             shape = segmentShape(i, done.size),
                             modifier = Modifier.animateItem(),
                             onUndo = { TodoStore.setDone(todo.id, false) },
+                            onRefundCounter = { counterId ->
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                val change = TodoStore.refundDoneCounter(todo.id, counterId)
+                                if (change != null) {
+                                    offerUndo("Refunded ${change.after.name} → ${change.after.count} (task still done)") {
+                                        CounterStore.adjust(counterId, -change.actualDelta)
+                                    }
+                                }
+                            },
                         )
                     }
                 }
@@ -962,7 +1137,8 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
             add(
                 SheetAction("Save as routine") { text, steps ->
                     saveIfChanged(text, steps)
-                    val saved = Reminder.onDemand(text, steps)
+                    val fresh = TodoStore.find(todo.id) ?: todo
+                    val saved = Reminder.onDemand(text, steps, fresh.counters)
                     ReminderStore.save(saved)
                     editingTodoId = null
                     offerUndo("Saved routine “${saved.text}”") { ReminderStore.delete(saved.id) }
@@ -979,6 +1155,11 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                 initialSpoiler = todo.spoiler,
                 allowSpoiler = true,
                 onSpoilerChange = { TodoStore.setSpoiler(todo.id, it) },
+                initialCounters = todo.counters,
+                allowCounters = true,
+                onCountersChange = { nextCounters ->
+                    TodoStore.updateContent(todo.id, todo.text, todo.steps, counters = nextCounters)
+                },
                 onOther = { text, steps ->
                     saveIfChanged(text, steps)
                     editingTodoId = null
@@ -1059,6 +1240,13 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     editingEvent?.let { event ->
         key(event.id) {
             EventSheet(initial = event, onDismiss = { editingEventId = null })
+        }
+    }
+
+    if (counterSheetOpen) {
+        val editingCounter = editingCounterId?.let { id -> allCounters.firstOrNull { it.id == id && it.isActive } }
+        key(editingCounter?.id) {
+            CounterSheet(initial = editingCounter, onDismiss = { counterSheetOpen = false })
         }
     }
 
@@ -1150,10 +1338,11 @@ private fun EmptyState(modifier: Modifier = Modifier) {
 }
 
 /** Tap ○ to tick off, tap text to peek (if private) or edit, long-press and drag to sort, ▶ to focus. */
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun TodoRow(
     todo: Todo,
+    countersById: Map<String, Counter>,
     revealed: Boolean,
     refresh: Int,
     shape: androidx.compose.ui.graphics.Shape,
@@ -1164,6 +1353,9 @@ private fun TodoRow(
     onPeekToggle: () -> Unit,
     onEdit: () -> Unit,
     onToggleStep: (Int) -> Unit,
+    onToggleCounterSkip: (String) -> Unit,
+    onCycleCounterDelta: (String, Int) -> Unit,
+    onRefillCounter: (String) -> Unit,
 ) {
     val masked = todo.isMaskedByDefault && !revealed
     val routineLabel = remember(todo.reminderId, todo.firedAt, refresh) {
@@ -1171,6 +1363,11 @@ private fun TodoRow(
     }
     val items = remember(todo.steps) { todo.checklistItems }
     val progress = remember(todo.steps) { todo.stepsProgress }
+    val validLinks = remember(todo.counters, countersById) {
+        todo.counters.filter { it.counterId in countersById }
+    }
+    val refillCounter = todo.refillCounterId?.let { countersById[it] }
+    val hasFooter = !masked && (items.isNotEmpty() || validLinks.isNotEmpty() || refillCounter != null)
     Surface(
         shape = shape,
         color = if (elevated) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surfaceContainer,
@@ -1204,8 +1401,8 @@ private fun TodoRow(
                         .padding(
                             start = 4.dp,
                             end = 6.dp,
-                            top = if (routineLabel != null || (!masked && items.isNotEmpty())) 12.dp else 16.dp,
-                            bottom = if (!masked && items.isNotEmpty()) 6.dp else if (routineLabel != null) 12.dp else 16.dp,
+                            top = if (routineLabel != null || hasFooter) 12.dp else 16.dp,
+                            bottom = if (hasFooter) 6.dp else if (routineLabel != null) 12.dp else 16.dp,
                         ),
                 ) {
                     Text(
@@ -1213,18 +1410,23 @@ private fun TodoRow(
                         style = MaterialTheme.typography.bodyLarge,
                         color = if (masked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     )
-                    if (routineLabel != null || (!masked && progress != null) || masked) {
+                    if (routineLabel != null || (!masked && progress != null) || masked || (!masked && refillCounter != null)) {
                         val overdue = routineLabel?.startsWith("since ") == true
                         val meta = listOfNotNull(
                             routineLabel?.let { "🔁 $it" },
                             if (!masked) progress?.let { "$it done" } else null,
+                            if (!masked) refillCounter?.let { "${it.countLabel()} left" } else null,
                             if (masked) "Tap to reveal" else null,
                         ).joinToString(" · ")
                         if (meta.isNotEmpty()) {
                             Text(
                                 meta,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (overdue) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = when {
+                                    !masked && refillCounter?.isLow == true -> MaterialTheme.colorScheme.error
+                                    overdue -> MaterialTheme.colorScheme.tertiary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
                             )
                         }
                     }
@@ -1241,6 +1443,69 @@ private fun TodoRow(
                 }
                 IconButton(onClick = onFocus, shapes = IconButtonDefaults.shapes()) {
                     Icon(painterResource(R.drawable.ic_play), "Focus on this", tint = MaterialTheme.colorScheme.primary)
+                }
+            }
+            if (!masked && validLinks.isNotEmpty()) {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(start = 52.dp, end = 14.dp, bottom = if (items.isEmpty()) 10.dp else 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    validLinks.forEach { link ->
+                        val c = countersById[link.counterId] ?: return@forEach
+                        val skipped = link.skipped
+                        val low = !skipped && c.isLow
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = when {
+                                skipped -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.65f)
+                                low -> MaterialTheme.colorScheme.errorContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            contentColor = when {
+                                skipped -> MaterialTheme.colorScheme.onSurfaceVariant
+                                low -> MaterialTheme.colorScheme.onErrorContainer
+                                else -> MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            border = if (skipped) BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant) else null,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .combinedClickable(
+                                    onClick = { onToggleCounterSkip(link.counterId) },
+                                    onLongClick = { onCycleCounterDelta(link.counterId, link.delta) },
+                                ),
+                        ) {
+                            val label = if (skipped) {
+                                "${c.displayName(revealed = revealed || !c.spoiler)} · skip"
+                            } else {
+                                val warn = if (low) " ⚠" else ""
+                                "${c.displayName(revealed = revealed || !c.spoiler)} ${c.deltaLabel(link.delta)} · ${c.count}$warn"
+                            }
+                            Text(
+                                label,
+                                style = MaterialTheme.typography.labelMedium,
+                                textDecoration = if (skipped) TextDecoration.LineThrough else TextDecoration.None,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            if (!masked && refillCounter != null && refillCounter.refillAmount != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 52.dp, end = 14.dp, bottom = if (items.isEmpty()) 10.dp else 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilledTonalButton(
+                        onClick = { onRefillCounter(refillCounter.id) },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.heightIn(min = 34.dp),
+                    ) {
+                        Text("+${refillCounter.refillAmount} Refilled", style = MaterialTheme.typography.labelMedium)
+                    }
                 }
             }
             if (!masked && items.isNotEmpty()) {
@@ -1533,6 +1798,9 @@ private fun SortTodoRow(
 @Composable
 private fun MorningTodayCard(
     todayItems: List<ScheduleItem>,
+    routineItems: List<ScheduleItem>,
+    openTodoCount: Int,
+    lowCounters: List<Counter>,
     freeGap: String?,
     horizon: List<ScheduleItem>,
     modifier: Modifier,
@@ -1549,12 +1817,13 @@ private fun MorningTodayCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(painterResource(R.drawable.ic_calendar), contentDescription = null, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Today", style = MaterialTheme.typography.titleLargeEmphasized, modifier = Modifier.weight(1f))
+                Text("Morning · Today", style = MaterialTheme.typography.titleLargeEmphasized, modifier = Modifier.weight(1f))
                 TextButton(onClick = onOpenSchedule, shapes = ButtonDefaults.shapes()) { Text("Schedule") }
             }
-            if (todayItems.isNotEmpty()) {
+            val shown = if (todayItems.isNotEmpty()) todayItems else routineItems.take(3)
+            if (shown.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                todayItems.take(4).forEach { item ->
+                shown.take(4).forEach { item ->
                     Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             if (item.allDay) "All day" else item.startAt?.let { clockTime(it) }.orEmpty(),
@@ -1562,7 +1831,7 @@ private fun MorningTodayCard(
                             modifier = Modifier.width(68.dp),
                         )
                         Text(
-                            item.title,
+                            if (item.kind == ScheduleKind.ROUTINE) "🔁 ${item.title}" else item.title,
                             style = MaterialTheme.typography.bodyLarge,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -1570,6 +1839,14 @@ private fun MorningTodayCard(
                         )
                     }
                 }
+            } else {
+                Text(
+                    if (openTodoCount > 0) "No events scheduled · $openTodoCount ${if (openTodoCount == 1) "to-do" else "to-dos"} for today."
+                    else "Your day is open — no events or to-dos scheduled yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
             if (freeGap != null) {
                 Text(
@@ -1577,6 +1854,15 @@ private fun MorningTodayCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f),
                     modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            if (lowCounters.isNotEmpty()) {
+                val lowText = lowCounters.joinToString(", ") { "${it.name} (${it.count} left)" }
+                Text(
+                    "⚠ Low stock: $lowText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 6.dp),
                 )
             }
             if (horizon.isNotEmpty()) {
@@ -1593,6 +1879,127 @@ private fun MorningTodayCard(
             }
             Spacer(Modifier.height(10.dp))
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                FilledTonalButton(onClick = onGotIt, shapes = ButtonDefaults.shapes()) { Text("Got it") }
+            }
+        }
+    }
+}
+
+/** Evening Tomorrow report card shown on Home so the evening check is always reachable even without the overlay. */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+private fun EveningTomorrowCard(
+    pending: TomorrowPending,
+    modifier: Modifier,
+    onOpenSchedule: () -> Unit,
+    onSetAlarm: (hour: Int, minute: Int, label: String) -> Unit,
+    onCheckAlarms: () -> Unit,
+    onPrepTodo: () -> Unit,
+    onGotIt: () -> Unit,
+) {
+    val earliest = pending.earliest
+    val earliestTime = earliest?.startAt?.let { clockTime(it) }.orEmpty()
+    val alarmMissing = pending.wakeAlarm is WakeAlarmStatus.MissingOrLate
+    Surface(
+        modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(28.dp),
+        color = if (alarmMissing) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
+        contentColor = if (alarmMissing) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onTertiaryContainer,
+    ) {
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("🌙", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (earliest != null) "Evening · Earliest $earliestTime" else "Evening · Tomorrow",
+                    style = MaterialTheme.typography.titleLargeEmphasized,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onOpenSchedule, shapes = ButtonDefaults.shapes()) { Text("Schedule") }
+            }
+            if (pending.schedule.items.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                pending.schedule.items.take(4).forEach { item ->
+                    Row(Modifier.fillMaxWidth().padding(vertical = 3.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (item.allDay) "All day" else item.startAt?.let { clockTime(it) }.orEmpty(),
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.width(68.dp),
+                        )
+                        Text(
+                            if (item.kind == ScheduleKind.ROUTINE) "🔁 ${item.title}" else item.title,
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                if (pending.schedule.items.size > 4) {
+                    Text(
+                        "+${pending.schedule.items.size - 4} more tomorrow",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(top = 2.dp),
+                    )
+                }
+            } else {
+                Text(
+                    "Tomorrow is clear — nothing scheduled yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+            if (pending.lowCounters.isNotEmpty()) {
+                val lowText = pending.lowCounters.joinToString(", ") { "${it.name} (${it.count} left)" }
+                Text(
+                    "⚠ Low stock: $lowText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            when (val wake = pending.wakeAlarm) {
+                is WakeAlarmStatus.SetBefore -> {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "✓ Morning alarm detected (~${clockTime(wake.triggerMs)})",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) { Text("Check") }
+                    }
+                }
+                is WakeAlarmStatus.MaskedByAnchor -> {
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Check morning alarm (an Anchor alarm is earlier)",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) { Text("Check") }
+                    }
+                }
+                is WakeAlarmStatus.MissingOrLate -> {
+                    val suggested = clockTime(wake.suggestedHour, wake.suggestedMinute)
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "⚠ No morning alarm before $earliestTime",
+                        style = MaterialTheme.typography.titleSmallEmphasized,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    FilledTonalButton(
+                        onClick = { onSetAlarm(wake.suggestedHour, wake.suggestedMinute, earliest?.title ?: "Morning") },
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text("Set $suggested alarm") }
+                }
+                null -> Unit
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)) {
+                if (earliest != null || pending.schedule.items.isNotEmpty()) {
+                    TextButton(onClick = onPrepTodo, shapes = ButtonDefaults.shapes()) { Text("+ Prep to-do") }
+                }
                 FilledTonalButton(onClick = onGotIt, shapes = ButtonDefaults.shapes()) { Text("Got it") }
             }
         }
@@ -1693,35 +2100,72 @@ private fun HomeScheduleRow(
     }
 }
 
-@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
-private fun DoneRow(todo: Todo, shape: androidx.compose.ui.graphics.Shape, modifier: Modifier, onUndo: () -> Unit) {
+private fun DoneRow(
+    todo: Todo,
+    countersById: Map<String, Counter>,
+    shape: androidx.compose.ui.graphics.Shape,
+    modifier: Modifier,
+    onUndo: () -> Unit,
+    onRefundCounter: (String) -> Unit,
+) {
+    val appliedLinks = remember(todo.counters, countersById) {
+        todo.counters.filter { it.appliedDelta != 0 && it.counterId in countersById }
+    }
     Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainerLow, modifier = modifier.fillMaxWidth()) {
-        Row(
-            Modifier.clickable(onClick = onUndo).padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                Modifier
-                    .size(26.dp)
-                    .clip(MaterialShapes.Cookie9Sided.toShape())
-                    .background(MaterialTheme.colorScheme.primary),
-                contentAlignment = Alignment.Center,
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().clickable(onClick = onUndo).padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    painterResource(R.drawable.ic_check),
-                    contentDescription = "Done, tap to undo",
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(16.dp),
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(MaterialShapes.Cookie9Sided.toShape())
+                        .background(MaterialTheme.colorScheme.primary),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_check),
+                        contentDescription = "Done, tap to undo",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Spacer(Modifier.width(14.dp))
+                Text(
+                    todo.displayText(revealed = false),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textDecoration = TextDecoration.LineThrough,
                 )
             }
-            Spacer(Modifier.width(14.dp))
-            Text(
-                todo.displayText(revealed = false),
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textDecoration = TextDecoration.LineThrough,
-            )
+            if (appliedLinks.isNotEmpty() && !todo.isMaskedByDefault) {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(start = 56.dp, end = 16.dp, bottom = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    appliedLinks.forEach { link ->
+                        val c = countersById[link.counterId] ?: return@forEach
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable { onRefundCounter(link.counterId) },
+                        ) {
+                            Text(
+                                "${c.displayName(revealed = !c.spoiler)} ${c.deltaLabel(link.appliedDelta)} ↩",
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

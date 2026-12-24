@@ -300,33 +300,51 @@ private enum class TodoPlacement(val label: String, val icon: Int, val descripti
     TODAY_BOTTOM("Today", R.drawable.ic_vertical_align_bottom, "Bottom of Today"),
     TODAY_TOP("Today", R.drawable.ic_vertical_align_top, "Top of Today"),
     WHENEVER("Whenever", R.drawable.ic_inbox, "Whenever"),
+    ;
+
+    fun next(): TodoPlacement = when (this) {
+        TODAY_BOTTOM -> TODAY_TOP
+        TODAY_TOP -> WHENEVER
+        WHENEVER -> TODAY_BOTTOM
+    }
 }
 
 @Composable
-private fun PlacementMenu(placement: TodoPlacement, onSelect: (TodoPlacement) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    Box {
-        TextButton(
-            onClick = { expanded = true },
-            contentPadding = PaddingValues(horizontal = 6.dp),
-            modifier = Modifier.heightIn(min = 48.dp),
-        ) {
-            Icon(painterResource(placement.icon), placement.description, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text(placement.label)
-            Icon(painterResource(R.drawable.ic_expand_more), "Choose placement", modifier = Modifier.size(18.dp))
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            TodoPlacement.entries.forEach { option ->
-                DropdownMenuItem(
-                    text = { Text(option.description) },
-                    leadingIcon = { Icon(painterResource(option.icon), null) },
-                    trailingIcon = if (option == placement) {
-                        { Icon(painterResource(R.drawable.ic_check), "Selected") }
-                    } else null,
-                    onClick = { expanded = false; onSelect(option) },
-                )
+private fun PlacementCyclePill(placement: TodoPlacement, onCycle: () -> Unit) {
+    val bg = when (placement) {
+        TodoPlacement.TODAY_TOP -> MaterialTheme.colorScheme.primaryContainer
+        TodoPlacement.WHENEVER -> MaterialTheme.colorScheme.tertiaryContainer
+        TodoPlacement.TODAY_BOTTOM -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val fg = when (placement) {
+        TodoPlacement.TODAY_TOP -> MaterialTheme.colorScheme.onPrimaryContainer
+        TodoPlacement.WHENEVER -> MaterialTheme.colorScheme.onTertiaryContainer
+        TodoPlacement.TODAY_BOTTOM -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = bg,
+        contentColor = fg,
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(50))
+            .semantics {
+                role = Role.Button
+                contentDescription = "${placement.description}. Tap to switch."
             }
+            .clickable(onClick = onCycle),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(placement.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            Spacer(Modifier.width(5.dp))
+            Icon(
+                painterResource(placement.icon),
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }
@@ -777,9 +795,9 @@ private fun CaptureSheetContent(
                                     }
                                 }
                                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                                    PlacementMenu(placement) {
+                                    PlacementCyclePill(placement) {
                                         view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                        placement = it
+                                        placement = placement.next()
                                     }
                                 }
                             }

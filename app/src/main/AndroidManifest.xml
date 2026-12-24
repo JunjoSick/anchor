@@ -3,6 +3,8 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Lets Anchor request Override Do Not Disturb on the silent pinned To-do channel if granted. -->
+    <uses-permission android:name="android.permission.ACCESS_NOTIFICATION_POLICY" />
     <!-- Timers must ring on time. USE_EXACT_ALARM is granted at install on Android 13+;
          Android 12 uses SCHEDULE_EXACT_ALARM, which it also grants by default. -->
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
@@ -101,6 +103,10 @@
 
         <receiver
             android:name=".notify.GoalActionReceiver"
+            android:exported="false" />
+
+        <receiver
+            android:name=".notify.CounterActionReceiver"
             android:exported="false" />
 
         <receiver

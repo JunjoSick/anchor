@@ -1,6 +1,5 @@
 package dev.junjo.anchor.ui
 
-import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -50,7 +49,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -59,9 +57,11 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.junjo.anchor.CLOCK_24H
 import dev.junjo.anchor.R
 import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.data.Checklist
+import dev.junjo.anchor.data.CounterLink
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.reminders.Reminders
@@ -71,7 +71,6 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 private enum class ScheduleMode(val label: String) {
     ONCE("Once"), DAYS("Days"), EVERY("Interval"), ANYTIME("Anytime")
@@ -119,7 +118,9 @@ private fun ReminderRow(
         }
         val count = r.stepCount
         val withSteps = if (count > 0) "$base · $count ${if (count == 1) "step" else "steps"}" else base
-        val withPin = if (r.addAsGoal && r.pinPill && !r.onDemand) "$withSteps · pinned" else withSteps
+        val cCount = r.counters.size
+        val withCounters = if (cCount > 0) "$withSteps · $cCount ${if (cCount == 1) "counter" else "counters"}" else withSteps
+        val withPin = if (r.addAsGoal && r.pinPill && !r.onDemand) "$withCounters · pinned" else withCounters
         if (r.addAsGoal && r.nudgeMinutes > 0 && !r.onDemand) "$withPin · nudge ${shortDuration(r.nudgeMinutes)}" else withPin
     }
     Surface(shape = shape, color = MaterialTheme.colorScheme.surfaceContainer, modifier = modifier.fillMaxWidth()) {
@@ -186,7 +187,6 @@ internal fun ReminderSheet(
     initialAlarm: Boolean? = null,
     onSaved: () -> Unit = onDismiss,
 ) {
-    val ctx = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val initialMode = when {
@@ -222,6 +222,7 @@ internal fun ReminderSheet(
     var stepsOn by rememberSaveable { mutableStateOf(!initial?.steps.isNullOrBlank() || initialMode == ScheduleMode.ANYTIME) }
     var steps by rememberSaveable { mutableStateOf(initial?.steps.orEmpty()) }
     var pendingStep by rememberSaveable { mutableStateOf("") }
+    var counterLinks by remember(initial?.id) { mutableStateOf(initial?.counters.orEmpty()) }
 
     var pickedTime by rememberSaveable {
         val savedTime = initial?.takeUnless { it.onDemand }?.let {
@@ -237,9 +238,8 @@ internal fun ReminderSheet(
         pickedTime?.let { it.clock ?: it.localTarget().toLocalTime() }
             ?: LocalTime.now().plusHours(1).withMinute(0)
     }
-    val timeFmt = remember { DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT) }
     if (pickingTime) {
-        val picker = rememberTimePickerState(time.hour, time.minute, DateFormat.is24HourFormat(ctx))
+        val picker = rememberTimePickerState(time.hour, time.minute, true)
         ClockTimeDialog(
             title = if (mode == ScheduleMode.DAYS) "Reminder time" else "Starting at",
             state = picker,
@@ -270,8 +270,9 @@ internal fun ReminderSheet(
     /** The reminder as it would be saved now. */
     fun draft(base: Long = System.currentTimeMillis()): Reminder {
         val cleanSteps = resolvedSteps()
+        val cleanCounters = if (mode == ScheduleMode.ANYTIME || addAsGoal) counterLinks.map { it.fresh() } else emptyList()
         if (mode == ScheduleMode.ANYTIME) {
-            val baseReminder = initial ?: Reminder.onDemand(text, cleanSteps)
+            val baseReminder = initial ?: Reminder.onDemand(text, cleanSteps, cleanCounters)
             return baseReminder.copy(
                 text = text,
                 days = 0,
@@ -283,12 +284,13 @@ internal fun ReminderSheet(
                 once = false,
                 steps = cleanSteps,
                 onDemand = true,
+                counters = cleanCounters,
             )
         }
         if (mode == ScheduleMode.ONCE) {
             val target = reminderTime.target(base)
             val zdt = Instant.ofEpochMilli(target).atZone(ZoneId.systemDefault())
-            val baseReminder = initial ?: Reminder.once(text, target, alarm, cleanSteps)
+            val baseReminder = initial ?: Reminder.once(text, target, alarm, cleanSteps, cleanCounters)
             return baseReminder.copy(
                 text = text,
                 hour = zdt.hour,
@@ -305,12 +307,13 @@ internal fun ReminderSheet(
                 nudgeMinutes = if (addAsGoal) nudgeMinutes else 0,
                 pinPill = if (addAsGoal) pinPill else false,
                 dayTimes = emptyMap(),
+                counters = cleanCounters,
             )
         }
         val (normH, normM, normDayTimes) = if (mode == ScheduleMode.DAYS) {
             Reminder.normalizeDayTimes(time.hour, time.minute, days, dayTimes)
         } else Triple(time.hour, time.minute, emptyMap())
-        val baseReminder = initial ?: Reminder.new(text, normH, normM, days, addAsGoal, cleanSteps)
+        val baseReminder = initial ?: Reminder.new(text, normH, normM, days, addAsGoal, cleanSteps, cleanCounters)
         val sameCycle = initial != null && !initial.once && !initial.onDemand && initial.everyMinutes == everyMinutes &&
             initial.hour == normH && initial.minute == normM
         return baseReminder.copy(
@@ -333,6 +336,7 @@ internal fun ReminderSheet(
             nudgeMinutes = if (addAsGoal) nudgeMinutes else 0,
             pinPill = if (addAsGoal) pinPill else false,
             dayTimes = normDayTimes,
+            counters = cleanCounters,
         )
     }
 
@@ -342,7 +346,7 @@ internal fun ReminderSheet(
         val overridePicker = rememberTimePickerState(
             initialHour = initMins / 60,
             initialMinute = initMins % 60,
-            is24Hour = DateFormat.is24HourFormat(ctx),
+            is24Hour = true,
         )
         ClockTimeDialog(
             title = if (oldMins == null) "Other time" else "Change time",
@@ -408,7 +412,7 @@ internal fun ReminderSheet(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     PickerField(
                         if (mode == ScheduleMode.DAYS) "Reminder time" else "Starting at",
-                        time.format(timeFmt),
+                        time.format(CLOCK_24H),
                         R.drawable.ic_schedule,
                         onClick = { keyboardTimeInput = false; pickingTime = true },
                         modifier = Modifier.weight(1f),
@@ -452,10 +456,10 @@ internal fun ReminderSheet(
                     overrideGroups.forEach { (overrideMins, groupDays) ->
                         var groupMask = 0
                         groupDays.forEach { groupMask = groupMask or (1 shl (it.value - 1)) }
-                        val overrideTime = LocalTime.of(overrideMins / 60, overrideMins % 60).format(timeFmt)
+                        val overrideTime = LocalTime.of(overrideMins / 60, overrideMins % 60).format(CLOCK_24H)
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                             PickerField(
-                                "Instead of ${time.format(timeFmt)}", overrideTime, R.drawable.ic_schedule,
+                                "Instead of ${time.format(CLOCK_24H)}", overrideTime, R.drawable.ic_schedule,
                                 action = "Change time for selected days",
                                 onClick = { editingOverride = overrideMins to groupMask },
                                 modifier = Modifier.weight(1f),
@@ -514,6 +518,7 @@ internal fun ReminderSheet(
                     onPendingItemChange = { pendingStep = it },
                     interactiveChecks = false,
                 )
+                CounterLinksSection(links = counterLinks, onLinksChange = { counterLinks = it })
             } else {
                 FormSwitch("Checklist steps", stepsOn) { stepsOn = it }
                 if (stepsOn) {
@@ -530,6 +535,7 @@ internal fun ReminderSheet(
                 FormSwitch("Ring like an alarm", alarm, "Ring for up to 5 minutes, with snooze.") { alarm = it }
                 FormSwitch("Put it on my list", addAsGoal) { addAsGoal = it }
                 if (addAsGoal) {
+                    CounterLinksSection(links = counterLinks, onLinksChange = { counterLinks = it })
                     FormSwitch("Pin pill until done", pinPill, "Keep it on screen until done or snoozed.") { pinPill = it }
                     Text("Keep nudging until done", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 2.dp))
                     Text(

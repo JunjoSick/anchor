@@ -48,7 +48,11 @@ object TodoStore {
         _todos.value = prune(read())
     }
 
-    data class StepToggleResult(val previousSteps: String?, val completedParent: Boolean)
+    data class StepToggleResult(
+        val previousSteps: String?,
+        val completedParent: Boolean,
+        val counterChanges: List<CounterChange> = emptyList(),
+    )
 
     private fun topOrder(list: List<Todo>, later: Boolean = false): Double {
         val bucket = if (later) list.whenever() else list.active()
@@ -70,6 +74,8 @@ object TodoStore {
         steps: String? = null,
         later: Boolean = false,
         spoiler: Boolean = false,
+        counters: List<CounterLink> = emptyList(),
+        refillCounterId: String? = null,
     ): Todo? {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty()) return null
@@ -89,6 +95,8 @@ object TodoStore {
                 steps = cleanSteps,
                 later = later,
                 spoiler = spoiler,
+                counters = counters.map { it.fresh() },
+                refillCounterId = refillCounterId,
             )
             created = todo
             list + todo
@@ -104,8 +112,14 @@ object TodoStore {
         if (clean.isNotEmpty()) edit(id) { it.copy(text = clean, updatedAt = System.currentTimeMillis()) }
     }
 
-    /** Updates a to-do's title, optional checklist sub-steps, and optional privacy spoiler flag together. */
-    fun updateContent(id: String, text: String, steps: String?, spoiler: Boolean? = null) {
+    /** Updates a to-do's title, optional checklist sub-steps, optional privacy spoiler flag, and linked counters. */
+    fun updateContent(
+        id: String,
+        text: String,
+        steps: String?,
+        spoiler: Boolean? = null,
+        counters: List<CounterLink>? = null,
+    ) {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         val cleanSteps = Checklist.normalizeSteps(steps)
         edit(id) {
@@ -113,8 +127,69 @@ object TodoStore {
                 text = clean.ifEmpty { it.text },
                 steps = cleanSteps,
                 spoiler = spoiler ?: it.spoiler,
+                counters = counters ?: it.counters,
             )
         }
+    }
+
+    /** Toggles per-occurrence skip for one linked counter on an active to-do ("not taking this pill today"). */
+    fun toggleCounterSkip(todoId: String, counterId: String) = edit(todoId) { todo ->
+        todo.copy(
+            counters = todo.counters.map { link ->
+                if (link.counterId == counterId) link.copy(skipped = !link.skipped) else link
+            },
+        )
+    }
+
+    /** Adjusts the per-occurrence delta for one linked counter on an active to-do (e.g. -1 -> -2). */
+    fun setCounterDelta(todoId: String, counterId: String, delta: Int) {
+        if (delta == 0) return
+        edit(todoId) { todo ->
+            todo.copy(
+                counters = todo.counters.map { link ->
+                    if (link.counterId == counterId) link.copy(delta = delta, skipped = false) else link
+                },
+            )
+        }
+    }
+
+    /** Refunds one counter that was applied when [todoId] was completed, keeping the to-do Done. */
+    fun refundDoneCounter(todoId: String, counterId: String): CounterChange? {
+        val todo = find(todoId) ?: return null
+        val link = todo.counters.firstOrNull { it.counterId == counterId && it.appliedDelta != 0 } ?: return null
+        val change = CounterStore.revertSingleLink(link)
+        edit(todoId) { cur ->
+            cur.copy(
+                counters = cur.counters.map { l ->
+                    if (l.counterId == counterId) l.copy(appliedDelta = 0, skipped = true) else l
+                },
+            )
+        }
+        return change
+    }
+
+    /** Finds an existing open "Refill <counter>" to-do linked to [counterId]. */
+    fun findOpenRefillTodo(counterId: String): Todo? =
+        _todos.value.allOpen().firstOrNull { it.refillCounterId == counterId }
+
+    /**
+     * Ensures one open "Refill <name>" to-do sits at the top of Today for a low-stock [counter].
+     * Returns `(todoId, createdNew)` so Undo can cleanly remove freshly auto-created ghosts.
+     */
+    fun ensureRefillTodo(counter: Counter): Pair<String?, Boolean> {
+        val existing = findOpenRefillTodo(counter.id)
+        if (existing != null) {
+            putFirst(existing.id)
+            return existing.id to false
+        }
+        val created = add(
+            text = "Refill ${counter.name}",
+            putFirst = true,
+            later = false,
+            spoiler = counter.spoiler,
+            refillCounterId = counter.id,
+        )
+        return created?.id to (created != null)
     }
 
     /** Toggles whole-item privacy spoiler masking on [id]. */
@@ -140,6 +215,7 @@ object TodoStore {
      */
     fun toggleStep(id: String, stepIndex: Int): StepToggleResult? {
         var result: StepToggleResult? = null
+        var completedTodoLinks: List<CounterLink> = emptyList()
         val now = System.currentTimeMillis()
         update { list ->
             list.map { todo ->
@@ -160,6 +236,8 @@ object TodoStore {
                 val formatted = Checklist.format(toggled).takeIf { it.isNotBlank() }
                 val items = toggled.filterIsInstance<NoteLine.Item>().filter { it.text.isNotBlank() }
                 val allDone = items.isNotEmpty() && items.all { it.checked }
+                val becameDone = allDone && todo.doneAt == null
+                if (becameDone && todo.counters.isNotEmpty()) completedTodoLinks = todo.counters
                 result = StepToggleResult(previousSteps = todo.steps, completedParent = allDone)
                 todo.copy(
                     steps = formatted,
@@ -168,30 +246,54 @@ object TodoStore {
                 )
             }
         }
+        if (completedTodoLinks.isNotEmpty()) {
+            val (updatedLinks, changes) = CounterStore.applyTodoLinks(completedTodoLinks)
+            edit(id) { it.copy(counters = updatedLinks) }
+            result = result?.copy(counterChanges = changes)
+        }
         if (result?.completedParent == true && ::appContext.isInitialized) {
             Reminders.cancelNudgeForTodo(appContext, id)
         }
         return result
     }
 
-    /** Restores a to-do's exact prior steps (and optionally re-opens it) for lossless Undo. */
-    fun restoreSteps(id: String, steps: String?, markActive: Boolean = false) = edit(id) {
-        it.copy(steps = steps, doneAt = if (markActive) null else it.doneAt)
-    }
-
-    fun setDone(id: String, done: Boolean) {
-        edit(id) { it.copy(doneAt = if (done) it.doneAt ?: System.currentTimeMillis() else null) }
-        if (done && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
-    }
-
-    fun toggle(id: String) {
-        var nowDone = false
+    /** Restores a to-do's exact prior steps (and optionally re-opens it, refunding applied counters) for lossless Undo. */
+    fun restoreSteps(id: String, steps: String?, markActive: Boolean = false) {
+        val current = find(id)
+        val revertedLinks = if (markActive && current != null && current.counters.any { it.appliedDelta != 0 }) {
+            CounterStore.revertTodoLinks(current.counters).first
+        } else null
         edit(id) {
-            val nextDoneAt = if (it.doneAt == null) System.currentTimeMillis() else null
-            nowDone = nextDoneAt != null
-            it.copy(doneAt = nextDoneAt)
+            it.copy(
+                steps = steps,
+                doneAt = if (markActive) null else it.doneAt,
+                counters = revertedLinks ?: it.counters,
+            )
         }
-        if (nowDone && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+    }
+
+    fun setDone(id: String, done: Boolean): List<CounterChange> {
+        val current = find(id) ?: return emptyList()
+        if (done && current.doneAt != null) return emptyList()
+        if (!done && current.doneAt == null) return emptyList()
+        val (updatedLinks, changes) = when {
+            done && current.counters.isNotEmpty() -> CounterStore.applyTodoLinks(current.counters)
+            !done && current.counters.any { it.appliedDelta != 0 } -> CounterStore.revertTodoLinks(current.counters)
+            else -> current.counters to emptyList()
+        }
+        edit(id) {
+            it.copy(
+                doneAt = if (done) it.doneAt ?: System.currentTimeMillis() else null,
+                counters = updatedLinks,
+            )
+        }
+        if (done && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+        return changes
+    }
+
+    fun toggle(id: String): List<CounterChange> {
+        val current = find(id) ?: return emptyList()
+        return setDone(id, current.doneAt == null)
     }
 
     fun delete(id: String) {
@@ -201,8 +303,14 @@ object TodoStore {
 
     fun restore(id: String) = edit(id) { it.copy(deleted = false) }
 
-    /** Adds a to-do created by a routine reminder, at the top with its occurrence metadata and fresh steps. */
-    fun addFromRoutine(text: String, reminderId: String, firedAt: Long, steps: String? = null): Todo? {
+    /** Adds a to-do created by a routine reminder, at the top with its occurrence metadata, fresh steps and linked counters. */
+    fun addFromRoutine(
+        text: String,
+        reminderId: String,
+        firedAt: Long,
+        steps: String? = null,
+        counters: List<CounterLink> = emptyList(),
+    ): Todo? {
         val clean = text.trim().replace(Regex("\\s+"), " ")
         if (clean.isEmpty()) return null
         val freshSteps = Checklist.resetAll(steps)
@@ -219,6 +327,7 @@ object TodoStore {
                 firedAt = firedAt,
                 order = topOrder(list),
                 steps = freshSteps,
+                counters = counters.map { it.fresh() },
             )
             created = todo
             list + todo
@@ -227,8 +336,15 @@ object TodoStore {
     }
 
     /** Attaches routine metadata to a reused open to-do (keeping any older [firedAt]) and promotes it to Today #1. */
-    fun attachRoutine(id: String, reminderId: String, firedAt: Long, steps: String? = null) {
+    fun attachRoutine(
+        id: String,
+        reminderId: String,
+        firedAt: Long,
+        steps: String? = null,
+        counters: List<CounterLink> = emptyList(),
+    ) {
         val freshSteps = Checklist.resetAll(steps)
+        val freshCounters = counters.map { it.fresh() }
         val now = System.currentTimeMillis()
         update { list ->
             val top = topOrder(list, later = false)
@@ -241,6 +357,7 @@ object TodoStore {
                         reminderId = it.reminderId ?: reminderId,
                         firedAt = it.firedAt ?: firedAt,
                         steps = it.steps ?: freshSteps,
+                        counters = it.counters.ifEmpty { freshCounters },
                         updatedAt = now,
                     )
                 } else it
@@ -248,9 +365,25 @@ object TodoStore {
         }
     }
 
+    /**
+     * Reconciles a reused open routine to-do with the routine's current linked counters without
+     * ever double-stacking deltas across missed days.
+     */
+    fun syncRoutineCounters(id: String, counters: List<CounterLink>) {
+        if (counters.isEmpty()) return
+        val fresh = counters.map { it.fresh() }
+        edit(id) { it.copy(counters = fresh) }
+    }
+
     /** Stamps a fresh unchecked copy of an on-demand or scheduled routine onto the top of Today. */
     fun startRoutine(reminder: Reminder): Todo? =
-        add(reminder.text, putFirst = true, steps = Checklist.resetAll(reminder.steps), later = false)
+        add(
+            reminder.text,
+            putFirst = true,
+            steps = Checklist.resetAll(reminder.steps),
+            later = false,
+            counters = reminder.counters.map { it.fresh() },
+        )
 
     /** Resets the staleness timer on a to-do. */
     fun keep(id: String) = edit(id) { it.copy(day = today()) }

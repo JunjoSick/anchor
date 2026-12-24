@@ -22,6 +22,7 @@ object AppPrefs {
     private const val EVENING_BRIEFING_MINUTES = "evening_briefing_minutes"
     private const val TODAY_ACK_DATE = "today_ack_date"
     private const val TOMORROW_ACK_DATE = "tomorrow_ack_date"
+    private const val TOMORROW_SNOOZED_UNTIL = "tomorrow_snoozed_until"
     private const val HIDDEN_CALENDAR_IDS = "hidden_calendar_ids"
     private const val LAST_WIDGET_VERSION_CODE = "last_widget_version_code"
 
@@ -136,6 +137,9 @@ object AppPrefs {
 
     fun tomorrowAckDate(ctx: Context): String? = prefs(ctx).getString(TOMORROW_ACK_DATE, null)
     fun setTomorrowAckDate(ctx: Context, isoDate: String) = prefs(ctx).edit { putString(TOMORROW_ACK_DATE, isoDate) }
+
+    fun tomorrowSnoozedUntil(ctx: Context): Long = prefs(ctx).getLong(TOMORROW_SNOOZED_UNTIL, 0L)
+    fun setTomorrowSnoozedUntil(ctx: Context, epochMs: Long) = prefs(ctx).edit { putLong(TOMORROW_SNOOZED_UNTIL, epochMs) }
 
     fun hiddenCalendarIds(ctx: Context): Set<Long> = _hiddenCalendars.value
 

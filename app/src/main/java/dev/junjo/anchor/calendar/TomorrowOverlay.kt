@@ -43,9 +43,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.junjo.anchor.R
 import dev.junjo.anchor.clockTime
-import java.time.LocalTime
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 /**
  * Warm, untuckable amber pill shown at evening briefing time when tomorrow has timed commitments
@@ -57,8 +54,14 @@ internal fun TomorrowPill(
     pending: TomorrowPending,
     touch: Modifier,
 ) {
-    val time = pending.earliest.startAt?.let { clockTime(it) }.orEmpty()
+    val earliest = pending.earliest
+    val time = earliest?.startAt?.let { clockTime(it) }.orEmpty()
     val alarmMissing = pending.wakeAlarm is WakeAlarmStatus.MissingOrLate
+    val label = when {
+        earliest != null -> "🌙 Tomorrow $time · ${earliest.title}"
+        pending.schedule.items.isNotEmpty() -> "🌙 Tomorrow · ${pending.schedule.items.first().title}"
+        else -> "🌙 Tomorrow is open"
+    }
     Surface(
         shape = RoundedCornerShape(50),
         color = if (alarmMissing) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.tertiaryContainer,
@@ -73,7 +76,7 @@ internal fun TomorrowPill(
             Icon(painterResource(R.drawable.ic_calendar), contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(7.dp))
             Text(
-                "🌙 Tomorrow $time · ${pending.earliest.title}",
+                label,
                 style = MaterialTheme.typography.titleSmallEmphasized,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -101,7 +104,8 @@ internal fun TomorrowStopCard(
     onPrepTodo: () -> Unit,
 ) {
     val view = LocalView.current
-    val timeStr = pending.earliest.startAt?.let { clockTime(it) }.orEmpty()
+    val earliest = pending.earliest
+    val timeStr = earliest?.startAt?.let { clockTime(it) }.orEmpty()
     val big = Modifier.fillMaxWidth().heightIn(min = ButtonDefaults.LargeContainerHeight)
     val bigPadding = ButtonDefaults.contentPaddingFor(ButtonDefaults.LargeContainerHeight)
 
@@ -128,19 +132,22 @@ internal fun TomorrowStopCard(
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "🌙 Tomorrow · Earliest $timeStr",
+                    if (earliest != null) "🌙 Tomorrow · Earliest $timeStr" else "🌙 Tomorrow",
                     style = MaterialTheme.typography.titleMediumEmphasized,
                     color = MaterialTheme.colorScheme.primary,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    pending.earliest.title,
+                    earliest?.title
+                        ?: pending.schedule.items.firstOrNull()?.title
+                        ?: "Schedule is open",
                     style = MaterialTheme.typography.headlineMediumEmphasized,
                     textAlign = TextAlign.Center,
                 )
 
-                val others = pending.schedule.items.filter { it.id != pending.earliest.id }
+                val leadId = earliest?.id ?: pending.schedule.items.firstOrNull()?.id
+                val others = pending.schedule.items.filter { it.id != leadId }
                 if (others.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Surface(
@@ -177,73 +184,102 @@ internal fun TomorrowStopCard(
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
-                when (val wake = pending.wakeAlarm) {
-                    is WakeAlarmStatus.SetBefore -> {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    "✓ Morning alarm detected (~${clockTime(wake.triggerMs)})",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) {
-                                    Text("Check")
-                                }
+                if (pending.lowCounters.isNotEmpty() || pending.openTodoCount > 0) {
+                    Spacer(Modifier.height(10.dp))
+                    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (pending.lowCounters.isNotEmpty()) {
+                            val lowText = pending.lowCounters.joinToString(", ") {
+                                "${it.displayName(revealed = false)} (${it.count})"
                             }
+                            Text(
+                                "⚠ Low stock: $lowText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (pending.openTodoCount > 0) {
+                            Text(
+                                "${pending.openTodoCount} ${if (pending.openTodoCount == 1) "to-do" else "to-dos"} still open from today",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
                         }
                     }
-                    is WakeAlarmStatus.MaskedByAnchor -> {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                }
+
+                val wake = pending.wakeAlarm
+                if (wake != null) {
+                    Spacer(Modifier.height(16.dp))
+                    when (wake) {
+                        is WakeAlarmStatus.SetBefore -> {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text(
-                                    "Can't verify morning alarm — an Anchor alarm/timer is earlier",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) {
-                                    Text("Check")
-                                }
-                            }
-                        }
-                    }
-                    is WakeAlarmStatus.MissingOrLate -> {
-                        val suggestedLabel = LocalTime.of(wake.suggestedHour, wake.suggestedMinute)
-                            .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.errorContainer,
-                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(Modifier.padding(16.dp)) {
-                                Text(
-                                    "⚠ No morning alarm before $timeStr",
-                                    style = MaterialTheme.typography.titleSmallEmphasized,
-                                )
-                                Spacer(Modifier.height(8.dp))
-                                FilledTonalButton(
-                                    onClick = { onSetAlarm(wake.suggestedHour, wake.suggestedMinute, pending.earliest.title) },
-                                    shapes = ButtonDefaults.shapes(),
-                                    modifier = Modifier.fillMaxWidth(),
+                                Row(
+                                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Text("Set $suggestedLabel alarm")
+                                    Text(
+                                        "✓ Morning alarm detected (~${clockTime(wake.triggerMs)})",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) {
+                                        Text("Check")
+                                    }
+                                }
+                            }
+                        }
+                        is WakeAlarmStatus.MaskedByAnchor -> {
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        "Can't verify morning alarm — an Anchor alarm/timer is earlier",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(onClick = onCheckAlarms, shapes = ButtonDefaults.shapes()) {
+                                        Text("Check")
+                                    }
+                                }
+                            }
+                        }
+                        is WakeAlarmStatus.MissingOrLate -> {
+                            val suggestedLabel = clockTime(wake.suggestedHour, wake.suggestedMinute)
+                            Surface(
+                                shape = RoundedCornerShape(20.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(Modifier.padding(16.dp)) {
+                                    Text(
+                                        "⚠ No morning alarm before $timeStr",
+                                        style = MaterialTheme.typography.titleSmallEmphasized,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    FilledTonalButton(
+                                        onClick = { onSetAlarm(wake.suggestedHour, wake.suggestedMinute, earliest?.title ?: "Morning") },
+                                        shapes = ButtonDefaults.shapes(),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text("Set $suggestedLabel alarm")
+                                    }
                                 }
                             }
                         }
@@ -265,8 +301,10 @@ internal fun TomorrowStopCard(
                     OutlinedButton(onClick = onSnooze, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) {
                         Text("Snooze 1 h", maxLines = 1)
                     }
-                    TextButton(onClick = onPrepTodo, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) {
-                        Text("+ Prep to-do", maxLines = 1)
+                    if (earliest != null || pending.schedule.items.isNotEmpty()) {
+                        TextButton(onClick = onPrepTodo, shapes = ButtonDefaults.shapes(), modifier = Modifier.weight(1f)) {
+                            Text("+ Prep to-do", maxLines = 1)
+                        }
                     }
                 }
             }

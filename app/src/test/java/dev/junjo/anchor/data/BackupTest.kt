@@ -24,13 +24,16 @@ class BackupTest {
             events = listOf(
                 CalendarEvent("e1", "Dentist", "2026-12-03", startMinute = 570, endMinute = 630, repeat = EventRepeat.NONE, alerts = setOf(AdvanceAlert.DAY_BEFORE_10AM, AdvanceAlert.MORNING_OF), createdAt = 7, updatedAt = 8),
             ),
+            counters = listOf(
+                Counter("c1", "Med A", count = 24, unit = "pills", defaultDelta = -1, refillAmount = 30, belowThreshold = 10, createdAt = 9, updatedAt = 10),
+            ),
         )
         val json = Backup.toJson(snapshot, exportedAt = 999)
         assertEquals(snapshot, Backup.fromJson(json))
         // Backup keeps the v1 top-level keys so old and new versions exchange backups cleanly.
         val obj = org.json.JSONObject(json)
         assertEquals(1, obj.getInt("version"))
-        org.junit.Assert.assertTrue(obj.has("goals") && obj.has("notes") && obj.has("reminders") && obj.has("events"))
+        org.junit.Assert.assertTrue(obj.has("goals") && obj.has("notes") && obj.has("reminders") && obj.has("events") && obj.has("counters"))
     }
 
     @Test fun importsV052BackupWithoutNewOptionalFields() {
@@ -50,6 +53,7 @@ class BackupTest {
         assertEquals(null, snap.todos[0].firedAt)
         assertEquals(1, snap.notes.size)
         assertEquals(1, snap.reminders.size)
+        assertEquals(0, snap.counters.size)
     }
 
     @Test fun mergeKeepsNewerCopyAndAddsMissing() {

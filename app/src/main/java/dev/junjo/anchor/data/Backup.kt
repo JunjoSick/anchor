@@ -20,15 +20,23 @@ object Backup {
         val notes: List<Note>,
         val reminders: List<Reminder>,
         val events: List<CalendarEvent> = emptyList(),
+        val counters: List<Counter> = emptyList(),
     )
 
-    data class Summary(val todos: Int, val notes: Int, val reminders: Int, val events: Int = 0) {
+    data class Summary(
+        val todos: Int,
+        val notes: Int,
+        val reminders: Int,
+        val events: Int = 0,
+        val counters: Int = 0,
+    ) {
         fun message(): String {
             val parts = buildList {
                 if (todos > 0) add(if (todos == 1) "1 to-do" else "$todos to-dos")
                 if (notes > 0) add(if (notes == 1) "1 note" else "$notes notes")
                 if (reminders > 0) add(if (reminders == 1) "1 reminder" else "$reminders reminders")
                 if (events > 0) add(if (events == 1) "1 event" else "$events events")
+                if (counters > 0) add(if (counters == 1) "1 counter" else "$counters counters")
             }
             return if (parts.isEmpty()) "Backup imported (nothing active to restore)"
             else "Restored ${parts.joinToString(", ")}"
@@ -44,11 +52,14 @@ object Backup {
         if (snapshot.events.isNotEmpty()) {
             put("events", JSONArray().apply { snapshot.events.forEach { put(it.toJson()) } })
         }
+        if (snapshot.counters.isNotEmpty()) {
+            put("counters", JSONArray().apply { snapshot.counters.forEach { put(it.toJson()) } })
+        }
     }.toString(2)
 
     fun fromJson(raw: String): Snapshot {
         val root = JSONObject(raw)
-        require(root.has("goals") || root.has("notes") || root.has("reminders") || root.has("events")) {
+        require(root.has("goals") || root.has("notes") || root.has("reminders") || root.has("events") || root.has("counters")) {
             "Not an Anchor backup file"
         }
         val todos = root.optJSONArray("goals")?.let { a ->
@@ -63,7 +74,10 @@ object Backup {
         val events = root.optJSONArray("events")?.let { a ->
             List(a.length()) { CalendarEvent.fromJson(a.getJSONObject(it)) }
         } ?: emptyList()
-        return Snapshot(todos, notes, reminders, events)
+        val counters = root.optJSONArray("counters")?.let { a ->
+            List(a.length()) { Counter.fromJson(a.getJSONObject(it)) }
+        } ?: emptyList()
+        return Snapshot(todos, notes, reminders, events, counters)
     }
 
     /** Merges two sync-ready lists by id, keeping whichever copy has the newer [updatedAt]. */
@@ -91,6 +105,7 @@ object Backup {
             notes = NoteStore.notes.value,
             reminders = ReminderStore.reminders.value,
             events = EventStore.events.value,
+            counters = CounterStore.counters.value,
         ),
     )
 
@@ -100,11 +115,13 @@ object Backup {
         NoteStore.merge(snapshot.notes)
         ReminderStore.merge(snapshot.reminders)
         EventStore.merge(snapshot.events)
+        CounterStore.merge(snapshot.counters)
         return Summary(
             todos = snapshot.todos.allOpen().size,
             notes = snapshot.notes.visible().size,
             reminders = ReminderStore.visible(snapshot.reminders, now).size,
             events = EventStore.active(snapshot.events).size,
+            counters = snapshot.counters.activeCounters().size,
         )
     }
 }

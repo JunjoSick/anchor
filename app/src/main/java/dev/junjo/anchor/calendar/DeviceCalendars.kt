@@ -182,7 +182,7 @@ class CalendarChangeJobService : JobService() {
         AnchorApp.scope.launch(Dispatchers.IO) {
             try {
                 CalendarAlerts.scheduleAll(app)
-                Briefings.evaluateEvening(app)
+                Briefings.evaluateAll(app)
                 Widgets.refresh(app, scheduleBoundary = true)
                 // TriggerContentUri jobs are one-shot in Android: re-arm right away while widget & permission are active.
                 sync(app, force = true)

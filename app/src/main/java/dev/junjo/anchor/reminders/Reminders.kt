@@ -84,9 +84,23 @@ object Reminders {
     private val _ringing = MutableStateFlow<Set<String>>(emptySet())
     val ringing: StateFlow<Set<String>> = _ringing.asStateFlow()
 
-    /** Active non-tuckable visual nudge shown on the floating pill while a nagging reminder stays undone. */
-    private val _activeNudge = MutableStateFlow<ActiveReminderNudge?>(null)
-    val activeNudge: StateFlow<ActiveReminderNudge?> = _activeNudge.asStateFlow()
+    /** Active non-tuckable visual nudges shown on the floating pill (cycles smoothly when >1 are active). */
+    private val _activeNudges = MutableStateFlow<List<ActiveReminderNudge>>(emptyList())
+    val activeNudges: StateFlow<List<ActiveReminderNudge>> = _activeNudges.asStateFlow()
+
+    val hasActiveNudge: Boolean get() = _activeNudges.value.isNotEmpty()
+
+    /** Pure helper: inserts or refreshes [nudge] at index 0 without dropping other active sticky reminders. */
+    internal fun upsertActiveNudge(
+        current: List<ActiveReminderNudge>,
+        nudge: ActiveReminderNudge,
+    ): List<ActiveReminderNudge> = listOf(nudge) + current.filterNot {
+        it.reminderId == nudge.reminderId || it.todoId == nudge.todoId
+    }
+
+    /** Pure helper: advances the pill display index cyclically across [size] sticky reminders. */
+    internal fun nextCycleIndex(currentIndex: Int, size: Int): Int =
+        if (size <= 1) 0 else (currentIndex + 1) % size
 
     /** Incremented when the floating pill should run `flashThreeTimes()` for an overdue reminder nudge. */
     private val _nudgeFlashSerial = MutableStateFlow(0)
@@ -258,11 +272,24 @@ object Reminders {
                 val open = TodoStore.todos.value.allOpen()
                 todoId = if (!r.once) {
                     when (val decision = resolveOccurrence(open, r.id, r.text, now)) {
-                        is Occurrence.Create -> TodoStore.addFromRoutine(r.text, decision.reminderId, decision.firedAt, steps = r.steps)?.id
+                        is Occurrence.Create -> TodoStore.addFromRoutine(
+                            r.text,
+                            decision.reminderId,
+                            decision.firedAt,
+                            steps = r.steps,
+                            counters = r.counters,
+                        )?.id
                         is Occurrence.Reuse -> {
                             if (decision.attachReminderId != null && decision.attachFiredAt != null) {
-                                TodoStore.attachRoutine(decision.todoId, decision.attachReminderId, decision.attachFiredAt, steps = r.steps)
+                                TodoStore.attachRoutine(
+                                    decision.todoId,
+                                    decision.attachReminderId,
+                                    decision.attachFiredAt,
+                                    steps = r.steps,
+                                    counters = r.counters,
+                                )
                             } else {
+                                TodoStore.syncRoutineCounters(decision.todoId, r.counters)
                                 TodoStore.putFirst(decision.todoId)
                             }
                             decision.todoId
@@ -274,7 +301,7 @@ object Reminders {
                         TodoStore.putFirst(existing.id)
                         existing.id
                     } else {
-                        TodoStore.add(r.text, putFirst = true, steps = r.steps, later = false)?.id
+                        TodoStore.add(r.text, putFirst = true, steps = r.steps, later = false, counters = r.counters)?.id
                     }
                 }
             }
@@ -389,7 +416,7 @@ object Reminders {
         if (!FloatingGoals.isOn(ctx)) return
         val label = todo.displayText(revealed = false)
         val isInteractive = ctx.getSystemService(PowerManager::class.java)?.isInteractive ?: true
-        _activeNudge.value = ActiveReminderNudge(
+        val next = ActiveReminderNudge(
             reminderId = reminderId,
             todoId = todo.id,
             label = label,
@@ -398,6 +425,7 @@ object Reminders {
             flashPending = flash && !isInteractive,
             pinned = pinned,
         )
+        _activeNudges.update { upsertActiveNudge(it, next) }
         if (flash && isInteractive) _nudgeFlashSerial.update { it + 1 }
         FloatingGoals.sync(ctx)
     }
@@ -447,44 +475,51 @@ object Reminders {
 
     /** Called by `FloatingGoalsService` on `SCREEN_ON` / `RESUMED` so pocket-fired nudges flash visibly. */
     fun consumePendingNudgeFlash() {
-        val cur = _activeNudge.value ?: return
-        if (cur.flashPending) {
-            _activeNudge.value = cur.copy(flashPending = false)
+        val cur = _activeNudges.value
+        if (cur.any { it.flashPending }) {
+            _activeNudges.value = cur.map { if (it.flashPending) it.copy(flashPending = false) else it }
             _nudgeFlashSerial.update { it + 1 }
         }
     }
 
     /**
-     * Temporarily hides/unpins the active pill for [minutes] (non-waking RTC), then pops it back
-     * non-tuckable with a flash unless the to-do was ticked off in the meantime.
+     * Temporarily hides/unpins all active sticky pills for [minutes] (non-waking RTC), then pops
+     * them back non-tuckable with a flash unless ticked off in the meantime.
      */
-    fun snoozeActiveNudge(ctx: Context, minutes: Int): ActiveReminderNudge? {
-        val cur = _activeNudge.value ?: return null
-        _activeNudge.value = null
+    fun snoozeActiveNudges(ctx: Context, minutes: Int): List<ActiveReminderNudge> {
+        val cur = _activeNudges.value
+        if (cur.isEmpty()) return emptyList()
+        _activeNudges.value = emptyList()
         val mins = minutes.coerceAtLeast(1)
         val at = System.currentTimeMillis() + mins * 60_000L
-        nudgePrefs(ctx).edit { putString(cur.reminderId, "$at|${cur.todoId}|${cur.count}|$MODE_SNOOZE") }
-        scheduleNonWakingExact(
-            ctx.getSystemService(AlarmManager::class.java),
-            at,
-            broadcast(ctx, ACTION_NUDGE, cur.reminderId, cur.todoId),
-        )
+        val am = ctx.getSystemService(AlarmManager::class.java)
+        nudgePrefs(ctx).edit {
+            cur.forEach { n ->
+                putString(n.reminderId, "$at|${n.todoId}|${n.count}|$MODE_SNOOZE")
+            }
+        }
+        cur.forEach { n ->
+            scheduleNonWakingExact(am, at, broadcast(ctx, ACTION_NUDGE, n.reminderId, n.todoId))
+        }
         return cur
     }
 
-    /** Lossless 1-tap Undo for [snoozeActiveNudge]. */
-    fun restoreSnoozedNudge(ctx: Context, prev: ActiveReminderNudge) {
-        val r = ReminderStore.find(prev.reminderId) ?: return
-        val todo = TodoStore.find(prev.todoId) ?: return
-        if (!todo.isActive || todo.later || r.deleted || !r.enabled) return
-        activatePill(ctx, r.id, todo, count = prev.count, pinned = r.pinPill || prev.pinned, flash = false)
-        if (r.nudgeMinutes > 0 && prev.count < MAX_NUDGES) {
-            armNudge(ctx, r, todo.id, prev.count)
-        } else if (r.pinPill) {
-            savePinnedOnly(ctx, r.id, todo.id, prev.count)
-        } else {
-            clearStoredNudge(ctx, r.id)
-            ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, r.id, null))
+    /** Lossless 1-tap Undo for [snoozeActiveNudges]. */
+    fun restoreSnoozedNudges(ctx: Context, prev: List<ActiveReminderNudge>) {
+        // Restore in reverse order so index 0 stays at index 0.
+        prev.asReversed().forEach { item ->
+            val r = ReminderStore.find(item.reminderId) ?: return@forEach
+            val todo = TodoStore.find(item.todoId) ?: return@forEach
+            if (!todo.isActive || todo.later || r.deleted || !r.enabled) return@forEach
+            activatePill(ctx, r.id, todo, count = item.count, pinned = r.pinPill || item.pinned, flash = false)
+            if (r.nudgeMinutes > 0 && item.count < MAX_NUDGES) {
+                armNudge(ctx, r, todo.id, item.count)
+            } else if (r.pinPill) {
+                savePinnedOnly(ctx, r.id, todo.id, item.count)
+            } else {
+                clearStoredNudge(ctx, r.id)
+                ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, r.id, null))
+            }
         }
     }
 
@@ -496,26 +531,24 @@ object Reminders {
             if (storedTodo == todoId) remId else null
         }
         matching.forEach { cancelNudgeForReminder(ctx, it) }
-        if (_activeNudge.value?.todoId == todoId) {
-            _activeNudge.value = null
-            promoteNextPinned(ctx)
-        }
+        _activeNudges.update { list -> list.filterNot { it.todoId == todoId } }
+        promotePinnedFromPrefs(ctx)
     }
 
     private fun cancelNudgeForReminder(ctx: Context, reminderId: String) {
         clearStoredNudge(ctx, reminderId)
         ctx.getSystemService(AlarmManager::class.java).cancel(broadcast(ctx, ACTION_NUDGE, reminderId, null))
-        if (_activeNudge.value?.reminderId == reminderId) {
-            _activeNudge.value = null
-            promoteNextPinned(ctx)
-        }
+        _activeNudges.update { list -> list.filterNot { it.reminderId == reminderId } }
+        promotePinnedFromPrefs(ctx)
     }
 
-    /** If another pinned routine is still open and not snoozed, surface it next on the pill. */
-    private fun promoteNextPinned(ctx: Context) {
-        if (_activeNudge.value != null || !FloatingGoals.isOn(ctx)) return
+    /** Ensures every non-snoozed pinned routine stored in prefs is represented in [_activeNudges]. */
+    private fun promotePinnedFromPrefs(ctx: Context) {
+        if (!FloatingGoals.isOn(ctx)) return
+        val existingIds = _activeNudges.value.map { it.reminderId }.toSet()
         val entries = nudgePrefs(ctx).all
         for ((remId, raw) in entries) {
+            if (remId in existingIds) continue
             val parts = (raw as? String)?.split("|") ?: continue
             val todoId = parts.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: continue
             val count = parts.getOrNull(2)?.toIntOrNull() ?: 0
@@ -525,7 +558,6 @@ object Reminders {
             val todo = TodoStore.find(todoId) ?: continue
             if (!r.deleted && r.enabled && r.addAsGoal && r.pinPill && todo.isActive && !todo.later) {
                 activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
-                return
             }
         }
     }
@@ -534,7 +566,7 @@ object Reminders {
         nudgePrefs(ctx).edit { remove(reminderId) }
     }
 
-    /** Restores pinned pills & pending nudges/snoozes after reboot or fires any overdue non-waking alarm on wake. */
+    /** Restores all pinned pills & pending nudges/snoozes after reboot or fires any overdue non-waking alarm on wake. */
     fun restoreNudges(ctx: Context, fireOverdue: Boolean = false) {
         val prefs = nudgePrefs(ctx)
         val entries = prefs.all
@@ -543,6 +575,7 @@ object Reminders {
         val am = ctx.getSystemService(AlarmManager::class.java)
         val drop = mutableListOf<String>()
         val overdue = mutableListOf<Pair<String, String>>()
+        val alreadyActive = _activeNudges.value.map { it.reminderId }.toSet()
         entries.forEach { (remId, raw) ->
             val parts = (raw as? String)?.split("|")
             val at = parts?.getOrNull(0)?.toLongOrNull()
@@ -556,7 +589,7 @@ object Reminders {
                 at == null || todoId == null || !validTarget -> drop += remId
                 mode == MODE_PIN -> {
                     if (!r.pinPill) drop += remId
-                    else if (_activeNudge.value == null) activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
+                    else if (remId !in alreadyActive) activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
                 }
                 mode == MODE_SNOOZE -> {
                     if (!r.pinPill && r.nudgeMinutes <= 0) drop += remId
@@ -571,10 +604,10 @@ object Reminders {
                     if (r.nudgeMinutes <= 0 || count >= MAX_NUDGES) {
                         if (r.pinPill) {
                             savePinnedOnly(ctx, remId, todoId, count)
-                            if (_activeNudge.value == null) activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
+                            if (remId !in alreadyActive) activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
                         } else drop += remId
                     } else {
-                        if (r.pinPill && _activeNudge.value == null) {
+                        if (r.pinPill && remId !in alreadyActive) {
                             activatePill(ctx, remId, todo, count = count, pinned = true, flash = false)
                         }
                         if (at <= now) {

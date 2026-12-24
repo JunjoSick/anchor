@@ -3,6 +3,8 @@ package dev.junjo.anchor.data
 import android.content.Context
 import android.util.AtomicFile
 import android.util.Log
+import dev.junjo.anchor.CLOCK_24H
+import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.reminders.Reminders
 import dev.junjo.anchor.widget.Widgets
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,8 +18,6 @@ import java.io.IOException
 import java.time.DayOfWeek
 import java.time.LocalTime
 import java.time.ZonedDateTime
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -59,6 +59,8 @@ data class Reminder(
     val pinPill: Boolean = false,
     /** Optional per-day time overrides (minutes since midnight 0..1439) for [days]-scheduled routines. */
     val dayTimes: Map<DayOfWeek, Int> = emptyMap(),
+    /** Optional linked counters stamped onto each created to-do when this reminder fires or starts. */
+    val counters: List<CounterLink> = emptyList(),
 ) {
     val repeatsByInterval: Boolean get() = !once && !onDemand && everyMinutes > 0
 
@@ -88,7 +90,7 @@ data class Reminder(
         }
 
     val timeText: String
-        get() = LocalTime.of(hour, minute).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+        get() = clockTime(hour, minute)
 
     val daysText: String
         get() = when {
@@ -106,9 +108,8 @@ data class Reminder(
                     val m = minutesOn(d)
                     if (m != baseMins) grouped.getOrPut(m) { mutableListOf() }.add(d)
                 }
-                val fmt = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
                 grouped.entries.joinToString(" · ") { (mins, group) ->
-                    val t = LocalTime.of(mins / 60, mins % 60).format(fmt)
+                    val t = LocalTime.of(mins / 60, mins % 60).format(CLOCK_24H)
                     "${formatDayGroup(group)} $t"
                 }
             }
@@ -148,6 +149,7 @@ data class Reminder(
                 },
             )
         }
+        if (counters.isNotEmpty()) put("counters", CounterLink.listToJson(counters))
     }
 
     companion object {
@@ -156,16 +158,25 @@ data class Reminder(
         const val WEEKEND = 0b1100000
         val SHORT_NAMES = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
-        fun new(text: String, hour: Int, minute: Int, days: Int, addAsGoal: Boolean, steps: String? = null): Reminder {
+        fun new(
+            text: String,
+            hour: Int,
+            minute: Int,
+            days: Int,
+            addAsGoal: Boolean,
+            steps: String? = null,
+            counters: List<CounterLink> = emptyList(),
+        ): Reminder {
             val now = System.currentTimeMillis()
             return Reminder(
                 UUID.randomUUID().toString(), text, hour, minute, days, true, addAsGoal, now, now,
                 steps = Checklist.resetAll(steps),
+                counters = counters.map { it.fresh() },
             )
         }
 
         /** An unscheduled reusable checklist/routine template started on demand with ▶. */
-        fun onDemand(text: String, steps: String? = null): Reminder {
+        fun onDemand(text: String, steps: String? = null, counters: List<CounterLink> = emptyList()): Reminder {
             val now = System.currentTimeMillis()
             return Reminder(
                 id = UUID.randomUUID().toString(),
@@ -179,17 +190,19 @@ data class Reminder(
                 updatedAt = now,
                 steps = Checklist.resetAll(steps),
                 onDemand = true,
+                counters = counters.map { it.fresh() },
             )
         }
 
         /** A one-off reminder at [at]. It still lands on the goal list when it goes off. */
-        fun once(text: String, at: Long, alarm: Boolean, steps: String? = null): Reminder {
+        fun once(text: String, at: Long, alarm: Boolean, steps: String? = null, counters: List<CounterLink> = emptyList()): Reminder {
             val now = System.currentTimeMillis()
             val time = java.time.Instant.ofEpochMilli(at).atZone(java.time.ZoneId.systemDefault())
             return Reminder(
                 UUID.randomUUID().toString(), text.trim(), time.hour, time.minute, days = 0,
                 createdAt = now, updatedAt = now, alarm = alarm, startAt = at, once = true,
                 steps = Checklist.normalizeSteps(steps),
+                counters = counters.map { it.fresh() },
             )
         }
 
@@ -247,6 +260,7 @@ data class Reminder(
                 nudgeMinutes = o.optInt("nudgeMinutes", 0).coerceAtLeast(0),
                 pinPill = o.optBoolean("pinPill", false),
                 dayTimes = parsedDayTimes,
+                counters = CounterLink.listFromJson(o.optJSONArray("counters")).map { it.fresh() },
             )
         }
 

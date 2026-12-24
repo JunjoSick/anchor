@@ -41,7 +41,9 @@ object GoalsNotification {
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            // Silent alarm category stays visible through DND & Bedtime mode (channel has no sound/vibration).
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(Notifications.openApp(ctx))
 
         if (active.isEmpty()) {

@@ -63,12 +63,16 @@ import dev.junjo.anchor.calendar.ScheduleItem
 import dev.junjo.anchor.calendar.ScheduleKind
 import dev.junjo.anchor.calendar.TomorrowPending
 import dev.junjo.anchor.clockTime
+import dev.junjo.anchor.data.Counter
+import dev.junjo.anchor.data.CounterLink
+import dev.junjo.anchor.data.CounterStore
 import dev.junjo.anchor.data.NoteLine
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.active
+import dev.junjo.anchor.data.activeCounters
 import dev.junjo.anchor.data.doneToday
 import dev.junjo.anchor.timer.FocusTimer
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +107,7 @@ class GoalsWidget : GlanceAppWidget() {
         }
         provideContent {
             val todos by TodoStore.todos.collectAsState()
+            val counters by CounterStore.counters.collectAsState()
             val events by EventStore.events.collectAsState()
             val reminders by ReminderStore.reminders.collectAsState()
             val timer by FocusTimer.state.collectAsState()
@@ -111,6 +116,7 @@ class GoalsWidget : GlanceAppWidget() {
             GlanceTheme {
                 WidgetContent(
                     todos = todos,
+                    counters = counters,
                     events = events,
                     reminders = reminders,
                     deviceEvents = deviceEvents,
@@ -133,6 +139,7 @@ class GoalsWidgetReceiver : GlanceAppWidgetReceiver() {
 
 private val GoalIdKey = ActionParameters.Key<String>("goal_id")
 private val StepIndexKey = ActionParameters.Key<Int>("step_index")
+private val CounterIdKey = ActionParameters.Key<String>("counter_id")
 
 class ToggleGoalAction : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
@@ -153,6 +160,14 @@ class ToggleStepAction : ActionCallback {
         val id = parameters[GoalIdKey] ?: return
         val idx = parameters[StepIndexKey] ?: return
         TodoStore.toggleStep(id, idx)
+    }
+}
+
+class ToggleCounterSkipAction : ActionCallback {
+    override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
+        val id = parameters[GoalIdKey] ?: return
+        val counterId = parameters[CounterIdKey] ?: return
+        TodoStore.toggleCounterSkip(id, counterId)
     }
 }
 
@@ -196,8 +211,9 @@ private sealed class WidgetRow(val itemId: Long) {
     class TodayCapsule(val text: String, val urgent: Boolean) : WidgetRow(stableId(1, text))
     class TodayHeader(val label: String) : WidgetRow(stableId(2, label))
     class TodayEntry(val item: ScheduleItem, val isHorizon: Boolean = false) : WidgetRow(stableId(3, item.id))
-    class Active(val todo: Todo, val expanded: Boolean) : WidgetRow(stableId(4, todo.id))
+    class Active(val todo: Todo, val expanded: Boolean, val counterSummary: String?, val expandable: Boolean) : WidgetRow(stableId(4, todo.id))
     class SubStep(val todoId: String, val index: Int, val item: NoteLine.Item) : WidgetRow(stableId(5, "$todoId#$index"))
+    class CounterEntry(val todoId: String, val link: CounterLink, val counter: Counter) : WidgetRow(stableId(7, "$todoId#${link.counterId}"))
     class Done(val todo: Todo) : WidgetRow(stableId(6, todo.id))
 }
 
@@ -213,6 +229,7 @@ internal fun stableId(kind: Int, key: String): Long =
 @Composable
 private fun WidgetContent(
     todos: List<Todo>,
+    counters: List<Counter>,
     events: List<CalendarEvent>,
     reminders: List<Reminder>,
     deviceEvents: List<DeviceEvent>,
@@ -226,6 +243,7 @@ private fun WidgetContent(
     val nowMs = System.currentTimeMillis()
     val active = todos.active()
     val done = todos.doneToday().take(DONE_SHOWN)
+    val countersById = counters.activeCounters().associateBy { it.id }
 
     val todaySchedule = Schedule.forDay(
         date = today,
@@ -263,8 +281,14 @@ private fun WidgetContent(
                 }
             }
             tomorrowPending != null -> {
-                val t = tomorrowPending.earliest.startAt?.let { clockTime(it) }.orEmpty()
-                add(WidgetRow.TodayCapsule("🌙 Tomorrow $t · ${tomorrowPending.earliest.title}", urgent = true))
+                val lead = tomorrowPending.earliest ?: tomorrowPending.schedule.items.firstOrNull()
+                val text = if (lead != null) {
+                    val t = if (lead.allDay) "All day" else lead.startAt?.let { clockTime(it) }.orEmpty()
+                    "🌙 Tomorrow $t · ${lead.title}".replace("  ", " ")
+                } else {
+                    "🌙 Tomorrow is open"
+                }
+                add(WidgetRow.TodayCapsule(text, urgent = tomorrowPending.earliest != null))
             }
             !short && nearHorizon.isNotEmpty() -> {
                 add(WidgetRow.TodayEntry(nearHorizon.first(), isHorizon = true))
@@ -272,11 +296,27 @@ private fun WidgetContent(
         }
 
         active.forEach { todo ->
-            val expanded = todo.hasSteps && !todo.isMaskedByDefault && todo.id in expandedIds
-            add(WidgetRow.Active(todo, expanded))
+            val validLinks = todo.counters.filter { it.counterId in countersById }
+            val refillCounter = todo.refillCounterId?.let { countersById[it] }
+            val expandable = !todo.isMaskedByDefault && (todo.hasSteps || validLinks.isNotEmpty())
+            val expanded = expandable && todo.id in expandedIds
+            val counterSummary = if (todo.isMaskedByDefault) null else when {
+                validLinks.isNotEmpty() -> validLinks.joinToString(" · ") { link ->
+                    val c = countersById[link.counterId]!!
+                    val name = c.displayName(revealed = false)
+                    if (link.skipped) "$name skip" else "$name ${c.count}"
+                }
+                refillCounter != null -> "${refillCounter.countLabel()} left"
+                else -> null
+            }
+            add(WidgetRow.Active(todo, expanded, counterSummary, expandable))
             if (expanded) {
                 todo.checklistItems.forEachIndexed { idx, step ->
                     add(WidgetRow.SubStep(todo.id, idx, step))
+                }
+                validLinks.forEach { link ->
+                    val c = countersById[link.counterId] ?: return@forEach
+                    add(WidgetRow.CounterEntry(todo.id, link, c))
                 }
             }
         }
@@ -361,8 +401,9 @@ private fun WidgetContent(
                         is WidgetRow.TodayCapsule -> TodayCapsuleLine(row.text, row.urgent, openScheduleIntent)
                         is WidgetRow.TodayHeader -> TodaySectionLabel(row.label, openScheduleIntent)
                         is WidgetRow.TodayEntry -> TodayEntryLine(row.item, row.isHorizon, openScheduleIntent)
-                        is WidgetRow.Active -> ActiveTodoLine(row.todo, row.expanded)
+                        is WidgetRow.Active -> ActiveTodoLine(row.todo, row.expanded, row.counterSummary, row.expandable)
                         is WidgetRow.SubStep -> SubStepLine(row.todoId, row.index, row.item)
+                        is WidgetRow.CounterEntry -> CounterEntryLine(row.todoId, row.link, row.counter)
                         is WidgetRow.Done -> DoneTodoLine(row.todo)
                     }
                 }
@@ -490,14 +531,21 @@ private fun TimerChip(timer: FocusTimer.State, compact: Boolean = false) {
 }
 
 @Composable
-private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
+private fun ActiveTodoLine(todo: Todo, expanded: Boolean, counterSummary: String?, expandable: Boolean) {
     val ctx = LocalContext.current
     val masked = todo.isMaskedByDefault
     val progress = if (masked) null else todo.stepsProgress
-    val textAction = if (todo.hasSteps && !masked) {
+    val textAction = if (expandable) {
         actionRunCallback<ToggleExpandTodoAction>(actionParametersOf(GoalIdKey to todo.id))
     } else {
         actionStartActivity<MainActivity>()
+    }
+    val subLine = when {
+        masked -> null
+        progress != null && counterSummary != null -> "$progress · $counterSummary"
+        progress != null -> if (expanded) "$progress done · tap to fold" else "$progress done · tap for steps"
+        counterSummary != null -> if (expanded) "$counterSummary · tap to fold" else "$counterSummary · tap to adjust"
+        else -> null
     }
     Row(
         GlanceModifier.fillMaxWidth().padding(vertical = 2.dp),
@@ -530,14 +578,44 @@ private fun ActiveTodoLine(todo: Todo, expanded: Boolean) {
                 maxLines = if (expanded) 4 else 2,
                 style = TextStyle(color = GlanceTheme.colors.onSurface, fontSize = 15.sp),
             )
-            if (progress != null) {
+            if (subLine != null) {
                 Text(
-                    if (expanded) "$progress done · tap to fold" else "$progress done · tap for steps",
+                    subLine,
                     maxLines = 1,
                     style = TextStyle(color = GlanceTheme.colors.onSurfaceVariant, fontSize = 12.sp),
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun CounterEntryLine(todoId: String, link: CounterLink, counter: Counter) {
+    val label = if (link.skipped) {
+        "${counter.displayName(revealed = false)} · skipped today (tap to include)"
+    } else {
+        "${counter.displayName(revealed = false)} ${counter.deltaLabel(link.delta)} (${counter.count} left) · tap to skip"
+    }
+    Row(
+        GlanceModifier
+            .fillMaxWidth()
+            .padding(start = 36.dp, top = 2.dp, bottom = 2.dp)
+            .clickable(
+                actionRunCallback<ToggleCounterSkipAction>(
+                    actionParametersOf(GoalIdKey to todoId, CounterIdKey to link.counterId),
+                ),
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            label,
+            maxLines = 1,
+            style = TextStyle(
+                color = if (link.skipped) GlanceTheme.colors.onSurfaceVariant else GlanceTheme.colors.primary,
+                fontSize = 12.sp,
+                textDecoration = if (link.skipped) TextDecoration.LineThrough else TextDecoration.None,
+            ),
+        )
     }
 }
 

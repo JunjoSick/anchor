@@ -54,7 +54,7 @@ data class CalendarEvent(
     val date: String,
     /** Minutes since midnight (`0..1439`), or null for an all-day event. */
     val startMinute: Int? = null,
-    /** Optional time-block end in minutes since midnight (`> startMinute`). */
+    /** Optional time-block end in minutes since midnight (`!= startMinute`; `< startMinute` ends the next day). */
     val endMinute: Int? = null,
     val repeat: EventRepeat = EventRepeat.NONE,
     val alerts: Set<AdvanceAlert> = DEFAULT_ALERTS,
@@ -68,6 +68,7 @@ data class CalendarEvent(
     val deleted: Boolean = false,
 ) {
     val isAllDay: Boolean get() = startMinute == null
+    val endsNextDay: Boolean get() = startMinute != null && endMinute != null && endMinute < startMinute
     val localDate: LocalDate get() = LocalDate.parse(date)
 
     fun startAt(onDate: LocalDate, zone: ZoneId): Long? {
@@ -77,8 +78,9 @@ data class CalendarEvent(
 
     fun endAt(onDate: LocalDate, zone: ZoneId): Long? {
         val start = startMinute ?: return null
-        val end = endMinute?.takeIf { it > start } ?: return null
-        return onDate.atTime(LocalTime.of(end / 60, end % 60)).atZone(zone).toInstant().toEpochMilli()
+        val end = endMinute?.takeIf { it != start } ?: return null
+        val endDate = if (end < start) onDate.plusDays(1) else onDate
+        return endDate.atTime(LocalTime.of(end / 60, end % 60)).atZone(zone).toInstant().toEpochMilli()
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -117,7 +119,7 @@ data class CalendarEvent(
                 title = title.trim(),
                 date = date.toString(),
                 startMinute = startMinute,
-                endMinute = endMinute?.takeIf { startMinute != null && it > startMinute },
+                endMinute = endMinute?.takeIf { startMinute != null && it != startMinute },
                 repeat = repeat,
                 alerts = alerts,
                 alarm = alarm,
@@ -256,7 +258,7 @@ object EventStore {
         val clean = event.copy(
             title = event.title.trim(),
             notes = event.notes?.trim()?.takeIf { it.isNotEmpty() },
-            endMinute = event.endMinute?.takeIf { event.startMinute != null && it > event.startMinute },
+            endMinute = event.endMinute?.takeIf { event.startMinute != null && it != event.startMinute },
             updatedAt = System.currentTimeMillis(),
         )
         if (clean.title.isEmpty() && !clean.deleted) return
@@ -268,7 +270,7 @@ object EventStore {
         }
         CalendarAlerts.scheduleAll(appContext)
         Widgets.refresh(appContext, scheduleBoundary = true)
-        AnchorApp.scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(appContext) }
+        AnchorApp.scope.launch(Dispatchers.IO) { Briefings.evaluateAll(appContext) }
     }
 
     fun delete(id: String) {
@@ -295,7 +297,7 @@ object EventStore {
         }
         CalendarAlerts.scheduleAll(appContext)
         Widgets.refresh(appContext, scheduleBoundary = true)
-        AnchorApp.scope.launch(Dispatchers.IO) { Briefings.evaluateEvening(appContext) }
+        AnchorApp.scope.launch(Dispatchers.IO) { Briefings.evaluateAll(appContext) }
     }
 
     private fun readEvents(): List<CalendarEvent> = try {

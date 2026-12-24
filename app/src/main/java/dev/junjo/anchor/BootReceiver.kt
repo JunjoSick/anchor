@@ -32,14 +32,14 @@ class BootReceiver : BroadcastReceiver() {
                 Anchors.catchUp()
                 Reminders.scheduleAll(app)
                 CalendarAlerts.scheduleAll(app)
-                Briefings.scheduleEvening(app)
+                Briefings.scheduleAll(app)
                 GoalsNotification.update(app)
                 FloatingGoals.sync(app)
                 val isUpgrade = intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
                 val pending = goAsync()
                 AnchorApp.scope.launch(Dispatchers.IO) {
                     try {
-                        Briefings.evaluateEvening(app)
+                        Briefings.evaluateAll(app)
                         CalendarChangeJobService.sync(app, force = true)
                         DayRollover.scheduleNow(app, force = true)
                         if (isUpgrade) {
@@ -55,7 +55,7 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
                 Reminders.scheduleAll(app)
                 CalendarAlerts.scheduleAll(app)
-                Briefings.scheduleEvening(app)
+                Briefings.scheduleAll(app)
                 val timer = FocusTimer.state.value
                 if (timer.status == FocusTimer.Status.RUNNING || timer.status == FocusTimer.Status.PAUSED) {
                     TimerNotifications.showRunning(app, timer)
@@ -63,6 +63,7 @@ class BootReceiver : BroadcastReceiver() {
                 val pending = goAsync()
                 AnchorApp.scope.launch(Dispatchers.IO) {
                     try {
+                        Briefings.evaluateAll(app)
                         DayRollover.scheduleNow(app, force = true)
                         Widgets.refreshNow(app)
                     } finally {
@@ -74,6 +75,7 @@ class BootReceiver : BroadcastReceiver() {
                 val pending = goAsync()
                 AnchorApp.scope.launch(Dispatchers.IO) {
                     try {
+                        Briefings.evaluateAll(app)
                         DayRollover.scheduleNow(app, force = true)
                         Widgets.refreshNow(app)
                     } finally {

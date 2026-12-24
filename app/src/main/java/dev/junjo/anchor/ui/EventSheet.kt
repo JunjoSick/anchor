@@ -1,6 +1,5 @@
 package dev.junjo.anchor.ui
 
-import android.text.format.DateFormat
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,13 +55,13 @@ import dev.junjo.anchor.calendar.EventStore
 import dev.junjo.anchor.calendar.ExternalEventAlerts
 import dev.junjo.anchor.calendar.Schedule
 import dev.junjo.anchor.clockTime
+import dev.junjo.anchor.clockTimeMinutes
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 import java.util.Locale
 
 private val EVENT_DATE_FMT = DateTimeFormatter.ofPattern("EEE d MMM yyyy", Locale.ENGLISH)
@@ -82,7 +81,6 @@ fun EventSheet(
     initialReminderTime: LocalTime? = null,
     initialAlarm: Boolean = false,
 ) {
-    val ctx = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val now = rememberNow(active = true, periodMs = 60_000L)
     val today = Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()).toLocalDate()
@@ -139,27 +137,30 @@ fun EventSheet(
         val cur = when {
             which == "start" -> startMinute
             hasEnd -> endMinute
-            else -> (startMinute + 60).coerceAtMost(1439)
+            else -> (startMinute + 60) % 1440
         }
         val tpState = rememberTimePickerState(
             initialHour = (cur / 60).coerceIn(0, 23),
             initialMinute = cur % 60,
-            is24Hour = DateFormat.is24HourFormat(ctx),
+            is24Hour = true,
         )
+        val pickedMinutes = tpState.hour * 60 + tpState.minute
         ClockTimeDialog(
             title = if (which == "start") "Start time" else "End time",
             state = tpState,
             onDismiss = { pickingTime = null },
-            error = if (which == "end" && tpState.hour * 60 + tpState.minute <= startMinute) {
-                "Choose a time after ${formatMinute(startMinute)}."
+            error = if (which == "end" && pickedMinutes == startMinute) {
+                "End time must differ from start (${clockTimeMinutes(startMinute)})."
+            } else null,
+            hint = if (which == "end" && pickedMinutes < startMinute) {
+                "Ends next day (${clockTimeMinutes(pickedMinutes)})"
             } else null,
             onConfirm = {
-                val m = tpState.hour * 60 + tpState.minute
                 if (which == "start") {
-                    startMinute = m
-                    if (hasEnd && endMinute <= m) endMinute = (m + 60).coerceAtMost(1439)
+                    startMinute = pickedMinutes
+                    if (hasEnd && endMinute == pickedMinutes) endMinute = (pickedMinutes + 60) % 1440
                 } else {
-                    endMinute = m
+                    endMinute = pickedMinutes
                     hasEnd = true
                 }
                 pickingTime = null
@@ -220,7 +221,7 @@ fun EventSheet(
                         "Start", formatMinute(startMinute), R.drawable.ic_schedule,
                         onClick = { pickingTime = "start" }, modifier = Modifier.weight(1f),
                     )
-                    if (!hasEnd && startMinute < 1439) {
+                    if (!hasEnd) {
                         Spacer(Modifier.width(8.dp))
                         TextButton(onClick = { pickingTime = "end" }) { Text("+ End time") }
                     }
@@ -229,15 +230,18 @@ fun EventSheet(
                     Spacer(Modifier.height(4.dp))
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         PickerField(
-                            "End", formatMinute(endMinute), R.drawable.ic_schedule,
-                            onClick = { pickingTime = "end" }, modifier = Modifier.weight(1f),
+                            if (endMinute < startMinute) "End · next day" else "End",
+                            formatMinute(endMinute),
+                            R.drawable.ic_schedule,
+                            onClick = { pickingTime = "end" },
+                            modifier = Modifier.weight(1f),
                         )
                         IconButton(onClick = { hasEnd = false }) {
                             Icon(painterResource(R.drawable.ic_close), "Remove end time")
                         }
                     }
-                    if (endMinute <= startMinute) {
-                        Text("Change the start or remove the end time.", color = MaterialTheme.colorScheme.error)
+                    if (endMinute == startMinute) {
+                        Text("Change the end time or remove it.", color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
@@ -281,7 +285,7 @@ fun EventSheet(
         val startAt = if (allDay) null else pickedDate.atTime(startMinute / 60, startMinute % 60)
             .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
         EventActions(
-            enabled = title.isNotBlank() && (allDay || !hasEnd || endMinute > startMinute),
+            enabled = title.isNotBlank() && (allDay || !hasEnd || endMinute != startMinute),
             date = pickedDate,
             startAt = startAt,
             alerts = alerts,
@@ -293,7 +297,7 @@ fun EventSheet(
                 title = title.trim(),
                 date = pickedDate.toString(),
                 startMinute = if (allDay) null else startMinute,
-                endMinute = if (allDay || !hasEnd || endMinute <= startMinute) null else endMinute,
+                endMinute = if (allDay || !hasEnd || endMinute == startMinute) null else endMinute,
                 repeat = repeat,
                 alerts = effectiveAlerts,
                 alarm = if (allDay) false else alarm,
@@ -451,6 +455,4 @@ private fun EventActions(
     )
 }
 
-private fun formatMinute(totalMinutes: Int): String =
-    LocalTime.of((totalMinutes / 60).coerceIn(0, 23), (totalMinutes % 60).coerceIn(0, 59))
-        .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+private fun formatMinute(totalMinutes: Int): String = clockTimeMinutes(totalMinutes)

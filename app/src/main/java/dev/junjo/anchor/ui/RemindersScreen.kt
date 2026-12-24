@@ -82,9 +82,12 @@ import dev.junjo.anchor.calendar.Schedule
 import dev.junjo.anchor.calendar.ScheduleItem
 import dev.junjo.anchor.calendar.ScheduleKind
 import dev.junjo.anchor.clockTime
+import dev.junjo.anchor.data.Counter
+import dev.junjo.anchor.data.CounterStore
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
 import dev.junjo.anchor.data.TodoStore
+import dev.junjo.anchor.data.activeCounters
 import dev.junjo.anchor.reminders.Reminders
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -119,6 +122,7 @@ fun RemindersScreen(
     val view = LocalView.current
     val allReminders by ReminderStore.reminders.collectAsStateWithLifecycle()
     val allEvents by EventStore.events.collectAsStateWithLifecycle()
+    val allCounters by CounterStore.counters.collectAsStateWithLifecycle()
     val externalAlerts by EventStore.externalAlerts.collectAsStateWithLifecycle()
     val hiddenCals by AppPrefs.hiddenCalendarsFlow.collectAsStateWithLifecycle()
 
@@ -150,6 +154,7 @@ fun RemindersScreen(
             .sortedWith(compareBy({ !it.enabled }, { Reminders.next(it) ?: Long.MAX_VALUE }))
     }
     val onDemand = remember(visibleReminders) { visibleReminders.filter { it.onDemand }.sortedBy { it.createdAt } }
+    val activeCounters = remember(allCounters) { allCounters.activeCounters() }
     val activeEvents = remember(allEvents) { EventStore.active(allEvents) }
     val alertKeys = remember(externalAlerts) { externalAlerts.map { it.key }.toSet() }
 
@@ -174,11 +179,14 @@ fun RemindersScreen(
     var editingReminderId by rememberSaveable { mutableStateOf<String?>(null) }
     var eventSheetOpen by rememberSaveable { mutableStateOf(false) }
     var editingEventId by rememberSaveable { mutableStateOf<String?>(null) }
+    var counterSheetOpen by rememberSaveable { mutableStateOf(false) }
+    var editingCounterId by rememberSaveable { mutableStateOf<String?>(null) }
     var newEventDateIso by rememberSaveable { mutableStateOf(today.toString()) }
     var externalAlertTarget by remember { mutableStateOf<DeviceEvent?>(null) }
 
     val editingReminder = editingReminderId?.let { id -> allReminders.firstOrNull { it.id == id && !it.deleted } }
     val editingEvent = editingEventId?.let { id -> allEvents.firstOrNull { it.id == id && !it.deleted } }
+    val editingCounter = editingCounterId?.let { id -> allCounters.firstOrNull { it.id == id && it.isActive } }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     val snackbar = remember { SnackbarHostState() }
@@ -472,6 +480,69 @@ fun RemindersScreen(
                         onStart = ::startRoutine,
                     )
                 }
+                item(key = "counters-header") {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        SectionHeader(
+                            if (activeCounters.isEmpty()) "Counters" else "Counters · ${activeCounters.size}",
+                            Modifier.weight(1f),
+                            topPadding = if (routines.isEmpty() && onDemand.isEmpty()) 8.dp else 20.dp,
+                        )
+                        TextButton(
+                            onClick = { editingCounterId = null; counterSheetOpen = true },
+                            shapes = ButtonDefaults.shapes(),
+                            modifier = Modifier.padding(top = 12.dp),
+                        ) { Text("+ Counter") }
+                    }
+                }
+                if (activeCounters.isEmpty()) {
+                    item(key = "counters-empty") {
+                        Text(
+                            "Track pill bottles or supplies manually or link them to routines — get reminded when stock drops below your limit.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                } else {
+                    itemsIndexed(activeCounters, key = { _, c -> "counter-${c.id}" }) { i, counter ->
+                        CounterRowCard(
+                            counter = counter,
+                            shape = segmentShape(i, activeCounters.size),
+                            modifier = Modifier.animateItem(),
+                            onEdit = { editingCounterId = counter.id; counterSheetOpen = true },
+                            onAdjust = { delta ->
+                                val change = CounterStore.adjust(counter.id, delta) ?: return@CounterRowCard
+                                if (change.actualDelta != 0) {
+                                    scope.launch {
+                                        snackbar.currentSnackbarData?.dismiss()
+                                        val res = snackbar.showSnackbar(
+                                            "${counter.name}: ${change.before.count} → ${change.after.count}",
+                                            actionLabel = "Undo",
+                                            duration = SnackbarDuration.Short,
+                                        )
+                                        if (res == SnackbarResult.ActionPerformed) {
+                                            CounterStore.adjust(counter.id, -change.actualDelta, isUndo = true)
+                                        }
+                                    }
+                                }
+                            },
+                            onRefill = {
+                                val change = CounterStore.refill(counter.id) ?: return@CounterRowCard
+                                scope.launch {
+                                    snackbar.currentSnackbarData?.dismiss()
+                                    val res = snackbar.showSnackbar(
+                                        "Refilled ${counter.name} → ${change.after.count}",
+                                        actionLabel = "Undo",
+                                        duration = SnackbarDuration.Short,
+                                    )
+                                    if (res == SnackbarResult.ActionPerformed) {
+                                        CounterStore.adjust(counter.id, -change.actualDelta, isUndo = true)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
             }
             item(key = "end") { Spacer(Modifier.height(8.dp)) }
         }
@@ -492,6 +563,14 @@ fun RemindersScreen(
                 initial = editingEvent,
                 initialDate = runCatching { LocalDate.parse(newEventDateIso) }.getOrDefault(today),
                 onDismiss = { eventSheetOpen = false },
+            )
+        }
+    }
+    if (counterSheetOpen) {
+        key(editingCounter?.id) {
+            CounterSheet(
+                initial = editingCounter,
+                onDismiss = { counterSheetOpen = false },
             )
         }
     }
@@ -686,9 +765,15 @@ private fun ScheduleItemRow(
     shape: androidx.compose.ui.graphics.Shape,
     onClick: () -> Unit,
 ) {
+    val zone = ZoneId.systemDefault()
     val timeLabel = when {
         item.allDay -> "All day"
-        item.startAt != null && item.endAt != null -> "${clockTime(item.startAt)}–${clockTime(item.endAt)}"
+        item.startAt != null && item.endAt != null -> {
+            val startDate = java.time.Instant.ofEpochMilli(item.startAt).atZone(zone).toLocalDate()
+            val endDate = java.time.Instant.ofEpochMilli(item.endAt).atZone(zone).toLocalDate()
+            val suffix = if (endDate.isAfter(startDate)) " (+1d)" else ""
+            "${clockTime(item.startAt)}–${clockTime(item.endAt)}$suffix"
+        }
         item.startAt != null -> clockTime(item.startAt)
         else -> ""
     }

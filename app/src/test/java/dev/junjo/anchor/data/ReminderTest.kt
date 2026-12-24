@@ -141,4 +141,28 @@ class ReminderTest {
         assertEquals(listOf(30, 60, 120), Reminders.snoozePresets(30))
         assertEquals(listOf(30, 60, 120), Reminders.snoozePresets(60))
     }
+
+    @Test fun multipleStickyRemindersStackWithoutOverridingAndCycleCleanly() {
+        val a = dev.junjo.anchor.reminders.ActiveReminderNudge("r1", "t1", "Take meds", count = 0, sinceMs = 100, pinned = true)
+        val b = dev.junjo.anchor.reminders.ActiveReminderNudge("r2", "t2", "Drink water", count = 0, sinceMs = 200, pinned = true)
+
+        val one = Reminders.upsertActiveNudge(emptyList(), a)
+        assertEquals(listOf("r1"), one.map { it.reminderId })
+
+        // Second sticky reminder goes to front without dropping the first.
+        val two = Reminders.upsertActiveNudge(one, b)
+        assertEquals(listOf("r2", "r1"), two.map { it.reminderId })
+
+        // Re-nudging r1 refreshes it in place at index 0 with zero duplicates.
+        val refreshed = Reminders.upsertActiveNudge(two, a.copy(count = 1))
+        assertEquals(listOf("r1", "r2"), refreshed.map { it.reminderId })
+        assertEquals(1, refreshed.first().count)
+
+        // Cycle index wraps cleanly.
+        assertEquals(0, Reminders.nextCycleIndex(0, 1))
+        assertEquals(1, Reminders.nextCycleIndex(0, 2))
+        assertEquals(0, Reminders.nextCycleIndex(1, 2))
+        assertEquals(2, Reminders.nextCycleIndex(1, 3))
+        assertEquals(0, Reminders.nextCycleIndex(2, 3))
+    }
 }
