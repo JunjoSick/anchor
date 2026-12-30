@@ -19,6 +19,7 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
@@ -49,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -58,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.junjo.anchor.CLOCK_24H
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.R
 import dev.junjo.anchor.clockTime
 import dev.junjo.anchor.data.Checklist
@@ -106,6 +109,8 @@ private fun ReminderRow(
     onEdit: () -> Unit,
     onStart: (() -> Unit)? = null,
 ) {
+    val ctx = LocalContext.current
+    val link = remember(r.text) { Links.firstUrl(r.text) }
     val dim = if (r.enabled || r.onDemand) 1f else 0.5f
     val subtitle = remember(r, refresh) {
         val base = when {
@@ -130,7 +135,7 @@ private fun ReminderRow(
         ) {
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
+                    LinkableText(
                         r.text,
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = dim),
@@ -157,6 +162,19 @@ private fun ReminderRow(
                 )
             }
             Spacer(Modifier.width(8.dp))
+            if (link != null) {
+                IconButton(
+                    onClick = { Links.open(ctx, link) },
+                    shapes = IconButtonDefaults.shapes(),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_open_in_new),
+                        contentDescription = "Open link",
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = dim),
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
             if (onStart != null) {
                 FilledTonalIconButton(onClick = onStart, shapes = IconButtonDefaults.shapes()) {
                     Icon(painterResource(R.drawable.ic_play), contentDescription = "Put on list now")
@@ -187,6 +205,7 @@ internal fun ReminderSheet(
     initialAlarm: Boolean? = null,
     onSaved: () -> Unit = onDismiss,
 ) {
+    val ctx = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     val initialMode = when {
@@ -223,6 +242,7 @@ internal fun ReminderSheet(
     var steps by rememberSaveable { mutableStateOf(initial?.steps.orEmpty()) }
     var pendingStep by rememberSaveable { mutableStateOf("") }
     var counterLinks by remember(initial?.id) { mutableStateOf(initial?.counters.orEmpty()) }
+    var confirmingDelete by rememberSaveable { mutableStateOf(false) }
 
     var pickedTime by rememberSaveable {
         val savedTime = initial?.takeUnless { it.onDemand }?.let {
@@ -370,6 +390,38 @@ internal fun ReminderSheet(
         )
     }
 
+    if (confirmingDelete && initial != null) {
+        val isRoutine = !initial.once
+        AlertDialog(
+            onDismissRequest = { confirmingDelete = false },
+            title = { Text(if (isRoutine) "Delete routine?" else "Delete reminder?") },
+            text = {
+                Text(
+                    if (isRoutine) "Remove “${initial.text}” from your routines?"
+                    else "Remove “${initial.text}”?",
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmingDelete = false }, shapes = ButtonDefaults.shapes()) {
+                    Text("Cancel")
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmingDelete = false
+                        ReminderStore.delete(initial.id)
+                        onDismiss()
+                    },
+                    shapes = ButtonDefaults.shapes(),
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+        )
+    }
+
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
             Modifier
@@ -383,6 +435,7 @@ internal fun ReminderSheet(
                 style = MaterialTheme.typography.headlineSmallEmphasized,
             )
             Spacer(Modifier.height(16.dp))
+            val titleLink = remember(text) { Links.firstUrl(text) }
             TextField(
                 value = text,
                 onValueChange = { text = it },
@@ -395,6 +448,20 @@ internal fun ReminderSheet(
                     unfocusedIndicatorColor = Color.Transparent,
                 ),
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                trailingIcon = if (titleLink != null) {
+                    {
+                        IconButton(
+                            onClick = { Links.open(ctx, titleLink) },
+                            shapes = IconButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_open_in_new),
+                                contentDescription = "Open link",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                } else null,
             )
             Spacer(Modifier.height(16.dp))
             ChoiceRow(ScheduleMode.entries, mode, { it.label }) {
@@ -550,8 +617,11 @@ internal fun ReminderSheet(
                 }
             }
             if (initial != null) {
-                TextButton(onClick = { ReminderStore.delete(initial.id); onDismiss() }) {
-                    Text("Delete reminder", color = MaterialTheme.colorScheme.error)
+                TextButton(onClick = { confirmingDelete = true }) {
+                    Text(
+                        if (initial.once) "Delete reminder" else "Delete routine",
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
             }
         }

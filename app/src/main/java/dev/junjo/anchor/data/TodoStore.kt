@@ -216,6 +216,7 @@ object TodoStore {
     fun toggleStep(id: String, stepIndex: Int): StepToggleResult? {
         var result: StepToggleResult? = null
         var completedTodoLinks: List<CounterLink> = emptyList()
+        var completedReminderId: String? = null
         val now = System.currentTimeMillis()
         update { list ->
             list.map { todo ->
@@ -237,7 +238,10 @@ object TodoStore {
                 val items = toggled.filterIsInstance<NoteLine.Item>().filter { it.text.isNotBlank() }
                 val allDone = items.isNotEmpty() && items.all { it.checked }
                 val becameDone = allDone && todo.doneAt == null
-                if (becameDone && todo.counters.isNotEmpty()) completedTodoLinks = todo.counters
+                if (becameDone) {
+                    completedReminderId = todo.reminderId
+                    if (todo.counters.isNotEmpty()) completedTodoLinks = todo.counters
+                }
                 result = StepToggleResult(previousSteps = todo.steps, completedParent = allDone)
                 todo.copy(
                     steps = formatted,
@@ -252,7 +256,7 @@ object TodoStore {
             result = result?.copy(counterChanges = changes)
         }
         if (result?.completedParent == true && ::appContext.isInitialized) {
-            Reminders.cancelNudgeForTodo(appContext, id)
+            Reminders.onTodoCompleted(appContext, id, completedReminderId)
         }
         return result
     }
@@ -287,7 +291,7 @@ object TodoStore {
                 counters = updatedLinks,
             )
         }
-        if (done && ::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+        if (done && ::appContext.isInitialized) Reminders.onTodoCompleted(appContext, id, current.reminderId)
         return changes
     }
 
@@ -297,8 +301,9 @@ object TodoStore {
     }
 
     fun delete(id: String) {
+        val reminderId = find(id)?.reminderId
         edit(id) { it.copy(deleted = true) }
-        if (::appContext.isInitialized) Reminders.cancelNudgeForTodo(appContext, id)
+        if (::appContext.isInitialized) Reminders.onTodoCompleted(appContext, id, reminderId)
     }
 
     fun restore(id: String) = edit(id) { it.copy(deleted = false) }

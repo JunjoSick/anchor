@@ -12,6 +12,7 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.edit
 import dev.junjo.anchor.AppPrefs
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Todo
 import dev.junjo.anchor.data.TodoStore
@@ -63,6 +64,7 @@ object Reminders {
     const val EXTRA_GOAL = "goal_id"
     const val EXTRA_SNOOZE_MINUTES = "snooze_minutes"
     const val EXTRA_SNOOZE_AT = "snooze_at"
+    const val EXTRA_OPEN_LINK = "open_link"
     const val SNOOZE_MINUTES = 10
     val SNOOZE_PRESETS = listOf(10, 30, 60)
     val NUDGE_PRESETS = listOf(0, 15, 30, 60)
@@ -230,6 +232,7 @@ object Reminders {
         am.cancel(broadcast(ctx, ACTION_SILENCE, id, null))
         am.cancel(broadcast(ctx, ACTION_SNOOZED, id, null))
         clearSnooze(ctx, id)
+        clearFiredTodo(ctx, id)
         _ringing.update { it - id }
     }
 
@@ -309,6 +312,8 @@ object Reminders {
         // The to-do may have been ticked off during a snooze; then there is nothing left to remind.
         if (snoozed && todoId != null && TodoStore.find(todoId)?.isActive == false) return
 
+        if (todoId != null) saveFiredTodo(ctx, r.id, todoId)
+
         // Pin the non-tuckable pill immediately when opted in, and/or arm visual follow-up nudges.
         if (r.addAsGoal && todoId != null) {
             val todo = TodoStore.find(todoId)
@@ -335,10 +340,17 @@ object Reminders {
     /** [loud]: rings on repeat and fills the screen. Otherwise a normal (or, once silenced, quiet) notification. */
     private fun post(ctx: Context, r: Reminder, goal: String?, loud: Boolean) {
         val snoozeMins = AppPrefs.snoozeMinutes(ctx)
+        val link = Links.firstUrl(r.text)
+        val contentText = when {
+            link != null && goal != null -> "Tap to open link · on your list"
+            link != null -> "Tap to open link"
+            goal != null -> "On your list until you tick it off"
+            else -> r.daysText
+        }
         val builder = NotificationCompat.Builder(ctx, if (r.alarm) Notifications.CH_REMINDER_ALARM else Notifications.CH_REMINDER)
             .setSmallIcon(R.drawable.ic_bell)
             .setContentTitle(r.text)
-            .setContentText(if (goal != null) "On your list until you tick it off" else r.daysText)
+            .setContentText(contentText)
             .setCategory(if (r.alarm) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
             .setPriority(if (r.alarm) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -356,11 +368,26 @@ object Reminders {
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
+            if (link != null) {
+                val openLink = PendingIntent.getActivity(
+                    ctx,
+                    0,
+                    Intent(ctx, ReminderAlarmActivity::class.java)
+                        .setData(Uri.parse("anchor://reminder/${r.id}/openlink"))
+                        .putExtra(EXTRA_ID, r.id)
+                        .putExtra(EXTRA_OPEN_LINK, true)
+                        .apply { if (goal != null) putExtra(EXTRA_GOAL, goal) }
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+                builder.addAction(R.drawable.ic_open_in_new, "Open link", openLink)
+            }
             // An alarm stays until it's answered with Done or Snooze.
             builder.setOngoing(true).setContentIntent(page)
             if (loud) builder.setFullScreenIntent(page, true) else builder.setSilent(true).setOnlyAlertOnce(true)
         } else {
-            builder.setAutoCancel(true).setContentIntent(Notifications.openApp(ctx))
+            val tapIntent = if (link != null) Links.openPendingIntent(ctx, link, notificationId(r.id)) else Notifications.openApp(ctx)
+            builder.setAutoCancel(true).setContentIntent(tapIntent)
         }
 
         val n = builder.build()
@@ -451,15 +478,17 @@ object Reminders {
         if (FloatingGoals.isOn(ctx)) {
             activatePill(ctx, reminderId, fresh, count = nextCount, pinned = r.pinPill, flash = true)
         } else {
+            val link = if (fresh.isMaskedByDefault) null else Links.firstUrl(r.text)
+            val tapIntent = if (link != null) Links.openPendingIntent(ctx, link, notificationId(reminderId)) else Notifications.openApp(ctx)
             val quiet = NotificationCompat.Builder(ctx, Notifications.CH_REMINDER)
                 .setSmallIcon(R.drawable.ic_bell)
                 .setContentTitle(label)
-                .setContentText("Still on your list")
+                .setContentText(if (link != null) "Tap to open link · still on your list" else "Still on your list")
                 .setCategory(NotificationCompat.CATEGORY_REMINDER)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
                 .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                 .setAutoCancel(true)
-                .setContentIntent(Notifications.openApp(ctx))
+                .setContentIntent(tapIntent)
                 .build()
             Notifications.post(ctx, notificationId(reminderId), quiet)
         }
@@ -523,7 +552,51 @@ object Reminders {
         }
     }
 
-    /** Cancels any armed/active pill or follow-up nudge immediately when its to-do is ticked Done, deleted, or moved to Whenever. */
+    /**
+     * Pure helper: collects every reminder ID whose notification, snooze, or nudge belongs to [todoId].
+     */
+    internal fun linkedReminderIds(
+        todoId: String,
+        todoReminderId: String?,
+        nudgeEntries: Map<String, *>,
+        snoozeEntries: Map<String, *>,
+        firedTodoEntries: Map<String, *>,
+    ): Set<String> = buildSet {
+        if (!todoReminderId.isNullOrBlank()) add(todoReminderId)
+        nudgeEntries.forEach { (remId, raw) ->
+            val storedTodo = (raw as? String)?.split("|")?.getOrNull(1)
+            if (storedTodo == todoId) add(remId)
+        }
+        snoozeEntries.forEach { (remId, raw) ->
+            val storedGoal = (raw as? String)?.split("|", limit = 2)?.getOrNull(1)
+            if (storedGoal == todoId) add(remId)
+        }
+        firedTodoEntries.forEach { (remId, raw) ->
+            if (raw == todoId) add(remId)
+        }
+    }
+
+    /**
+     * Called when [todoId] is ticked Done or deleted: removes any active reminder notification
+     * (including ringing alarm / pending snooze) AND cancels any pinned pill or follow-up nudge.
+     */
+    fun onTodoCompleted(ctx: Context, todoId: String, reminderId: String? = null) {
+        val ids = linkedReminderIds(
+            todoId = todoId,
+            todoReminderId = reminderId,
+            nudgeEntries = nudgePrefs(ctx).all,
+            snoozeEntries = snoozePrefs(ctx).all,
+            firedTodoEntries = firedTodoPrefs(ctx).all,
+        )
+        ids.forEach { remId ->
+            answered(ctx, remId)
+            cancelNudgeForReminder(ctx, remId)
+        }
+        _activeNudges.update { list -> list.filterNot { it.todoId == todoId } }
+        promotePinnedFromPrefs(ctx)
+    }
+
+    /** Cancels any armed/active pill or follow-up nudge immediately when its to-do is moved to Whenever. */
     fun cancelNudgeForTodo(ctx: Context, todoId: String) {
         val prefs = nudgePrefs(ctx)
         val matching = prefs.all.entries.mapNotNull { (remId, value) ->
@@ -628,6 +701,17 @@ object Reminders {
     private fun scheduleNonWakingExact(am: AlarmManager, at: Long, pi: PendingIntent) {
         if (am.canScheduleExactAlarms()) am.setExact(AlarmManager.RTC, at, pi)
         else am.set(AlarmManager.RTC, at, pi)
+    }
+
+    private fun firedTodoPrefs(ctx: Context) =
+        ctx.applicationContext.getSharedPreferences("reminder_active_todos", Context.MODE_PRIVATE)
+
+    private fun saveFiredTodo(ctx: Context, reminderId: String, todoId: String) {
+        firedTodoPrefs(ctx).edit { putString(reminderId, todoId) }
+    }
+
+    private fun clearFiredTodo(ctx: Context, reminderId: String) {
+        firedTodoPrefs(ctx).edit { remove(reminderId) }
     }
 
     private fun snoozePrefs(ctx: Context) =

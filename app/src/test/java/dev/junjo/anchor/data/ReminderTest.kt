@@ -165,4 +165,24 @@ class ReminderTest {
         assertEquals(2, Reminders.nextCycleIndex(1, 3))
         assertEquals(0, Reminders.nextCycleIndex(2, 3))
     }
+
+    @Test fun linkedReminderIdsCollectsAllNotificationsNudgesAndSnoozesForCompletedTodo() {
+        val linked = Reminders.linkedReminderIds(
+            todoId = "t1",
+            todoReminderId = "r-primary",
+            nudgeEntries = mapOf(
+                "r-nudge" to "1000|t1|1|NUDGE",
+                "r-other-nudge" to "1000|t2|0|PIN",
+            ),
+            snoozeEntries = mapOf(
+                "r-snooze" to "2000|t1",
+                "r-other-snooze" to "2000|t2",
+            ),
+            firedTodoEntries = mapOf(
+                "r-once" to "t1",
+                "r-other-once" to "t3",
+            ),
+        )
+        assertEquals(setOf("r-primary", "r-nudge", "r-snooze", "r-once"), linked)
+    }
 }

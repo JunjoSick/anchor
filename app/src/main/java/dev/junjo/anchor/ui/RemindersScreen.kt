@@ -73,6 +73,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.AppPrefs
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.R
 import dev.junjo.anchor.calendar.DeviceCalendars
 import dev.junjo.anchor.calendar.DeviceEvent
@@ -758,6 +759,7 @@ private fun DayCell(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ScheduleItemRow(
     item: ScheduleItem,
@@ -765,6 +767,8 @@ private fun ScheduleItemRow(
     shape: androidx.compose.ui.graphics.Shape,
     onClick: () -> Unit,
 ) {
+    val ctx = LocalContext.current
+    val link = remember(item.title) { Links.firstUrl(item.title) }
     val zone = ZoneId.systemDefault()
     val timeLabel = when {
         item.allDay -> "All day"
@@ -802,7 +806,7 @@ private fun ScheduleItemRow(
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(
+                LinkableText(
                     item.title,
                     style = MaterialTheme.typography.bodyLarge,
                     maxLines = 2,
@@ -819,6 +823,19 @@ private fun ScheduleItemRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (link != null) {
+                IconButton(
+                    onClick = { Links.open(ctx, link) },
+                    shapes = IconButtonDefaults.shapes(),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_open_in_new),
+                        contentDescription = "Open link",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }

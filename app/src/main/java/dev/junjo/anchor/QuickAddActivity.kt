@@ -97,8 +97,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
@@ -505,7 +507,10 @@ private fun CaptureSheetContent(
     val keyboard = LocalSoftwareKeyboardController.current
 
     var tab by rememberSaveable { mutableStateOf(initialTab) }
-    var text by rememberSaveable { mutableStateOf(initialText) }
+    var fieldValue by rememberSaveable(stateSaver = TextFieldValue.Saver) {
+        mutableStateOf(TextFieldValue(initialText, selection = TextRange(initialText.length)))
+    }
+    val text = fieldValue.text
     var added by rememberSaveable { mutableIntStateOf(0) }
 
     // To-do checklist, placement (Today ↓ / Today ↑ / Whenever), privacy spoiler, & on-demand routines
@@ -576,7 +581,7 @@ private fun CaptureSheetContent(
         if (closeAfter) {
             onClose()
         } else {
-            text = ""
+            fieldValue = TextFieldValue("")
             todoSteps = ""
             todoSpoiler = false
             added++
@@ -591,7 +596,7 @@ private fun CaptureSheetContent(
         if (closeAfter) {
             onClose()
         } else {
-            text = ""
+            fieldValue = TextFieldValue("")
             added++
         }
     }
@@ -655,7 +660,19 @@ private fun CaptureSheetContent(
     }
 
     // 1. Expanding 4-pill switcher
-    ModeSwitcher(active = tab, onSelect = { tab = it })
+    ModeSwitcher(active = tab, onSelect = { next ->
+        if ((tab == CaptureTab.NOTE) != (next == CaptureTab.NOTE)) {
+            // Clear any active IME composing span across the single/multi-line swap while
+            // keeping the exact cursor position so switching To-do <-> Note never jumps to 0.
+            val len = fieldValue.text.length
+            val clamped = TextRange(
+                fieldValue.selection.start.coerceIn(0, len),
+                fieldValue.selection.end.coerceIn(0, len),
+            )
+            fieldValue = fieldValue.copy(selection = clamped, composition = null)
+        }
+        tab = next
+    })
     Spacer(Modifier.height(14.dp))
 
     // 2. Living input surface (separate keys for single-line vs multi-line avoid Compose scroll-state crashes)
@@ -668,8 +685,8 @@ private fun CaptureSheetContent(
     if (tab == CaptureTab.NOTE) {
         key("multiline-input") {
             TextField(
-                value = text,
-                onValueChange = { text = it },
+                value = fieldValue,
+                onValueChange = { fieldValue = it },
                 modifier = Modifier.fillMaxWidth().focusRequester(noteFocus),
                 placeholder = {
                     Text(if (checklist) "One item per line…" else "Write it down…")
@@ -688,8 +705,8 @@ private fun CaptureSheetContent(
     } else {
         key("singleline-input") {
             TextField(
-                value = text,
-                onValueChange = { text = it },
+                value = fieldValue,
+                onValueChange = { fieldValue = it },
                 modifier = Modifier.fillMaxWidth().focusRequester(lineFocus),
                 placeholder = {
                     Text(

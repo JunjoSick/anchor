@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import dev.junjo.anchor.AppPrefs
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.TodoStore
 import dev.junjo.anchor.data.allOpen
@@ -142,6 +143,8 @@ object CalendarAlerts {
             else TodoStore.add(planned.title, putFirst = true, later = false)
         }
 
+        val alertId = 20_000 + (planned.id.hashCode() and 0xFFFF)
+        val link = Links.firstUrl(planned.title)
         val channel = if (planned.alarm) Notifications.CH_REMINDER_ALARM else Notifications.CH_REMINDER
         val notif = NotificationCompat.Builder(ctx, channel)
             .setSmallIcon(R.drawable.ic_calendar)
@@ -149,6 +152,8 @@ object CalendarAlerts {
             .setContentText(
                 when {
                     isAdvance -> "Heads-up · upcoming event"
+                    link != null && planned.addAsGoal -> "Tap to open link · added to your list"
+                    link != null -> "Tap to open link"
                     planned.addAsGoal -> "${planned.whenPhrase} · added to your list"
                     else -> planned.whenPhrase
                 },
@@ -157,9 +162,9 @@ object CalendarAlerts {
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
-            .setContentIntent(Notifications.openApp(ctx))
+            .setContentIntent(if (link != null) Links.openPendingIntent(ctx, link, alertId) else Notifications.openApp(ctx))
             .build()
-        Notifications.post(ctx, 20_000 + (planned.id.hashCode() and 0xFFFF), notif)
+        Notifications.post(ctx, alertId, notif)
     }
 
     private fun broadcast(ctx: Context, triggerAt: Long?): PendingIntent =

@@ -113,6 +113,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.MainActivity
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
@@ -151,6 +152,7 @@ import dev.junjo.anchor.trip.TripStatus
 import dev.junjo.anchor.trip.Trips
 import dev.junjo.anchor.trip.flashThreeTimes
 import dev.junjo.anchor.ui.AnchorTheme
+import dev.junjo.anchor.ui.LinkableText
 import dev.junjo.anchor.ui.TimerDisc
 import dev.junjo.anchor.ui.segmentShape
 import kotlinx.coroutines.Dispatchers
@@ -862,6 +864,10 @@ class FloatingGoalsService : Service(), LifecycleOwner, SavedStateRegistryOwner 
                             showList(false)
                             open(Intent(this@FloatingGoalsService, MainActivity::class.java))
                         },
+                        onOpenLink = { url ->
+                            showList(false)
+                            Links.open(this@FloatingGoalsService, url)
+                        },
                         onTripDone = ::finishTripDone,
                         onTripLater = {
                             showList(false)
@@ -1174,6 +1180,7 @@ private fun Bubble(
     onAnchorReturn: () -> Unit,
     onOpenTomorrow: () -> Unit,
     onOpenApp: () -> Unit,
+    onOpenLink: (String) -> Unit,
     onTripDone: () -> Unit,
     onTripLater: () -> Unit,
     onTripCancel: () -> Unit,
@@ -1331,6 +1338,7 @@ private fun Bubble(
                 onAdd = onAdd,
                 onQuickAnchor = onQuickAnchor,
                 onOpenApp = onOpenApp,
+                onOpenLink = onOpenLink,
                 onTuck = if (hasReminderNudge) onNudgeSnooze else onTuck,
             )
         }
@@ -1633,6 +1641,7 @@ private fun ExpandedList(
     onAdd: (QuickAddActivity.Kind) -> Unit,
     onQuickAnchor: () -> Unit,
     onOpenApp: () -> Unit,
+    onOpenLink: (String) -> Unit,
     onTuck: () -> Unit,
 ) {
     val view = LocalView.current
@@ -1808,6 +1817,7 @@ private fun ExpandedList(
                                 expandedIds = if (todo.id in expandedIds) expandedIds - todo.id else expandedIds + todo.id
                             },
                             onToast = onToast,
+                            onOpenLink = onOpenLink,
                             onTrailingAction = { onFocus(todo) },
                         )
                     }
@@ -1880,6 +1890,7 @@ private fun ExpandedList(
                                     expandedIds = if (todo.id in expandedIds) expandedIds - todo.id else expandedIds + todo.id
                                 },
                                 onToast = onToast,
+                                onOpenLink = onOpenLink,
                                 onTrailingAction = {
                                     view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                     TodoStore.setLater(todo.id, false)
@@ -1950,10 +1961,13 @@ private fun BubbleTodoRow(
     onToggleReveal: () -> Unit,
     onToggleExpand: () -> Unit,
     onToast: (String, (() -> Unit)?) -> Unit,
+    onOpenLink: (String) -> Unit,
     onTrailingAction: () -> Unit,
 ) {
     val view = LocalView.current
     val isMasked = todo.isMaskedByDefault && !isRevealed
+    val visibleText = remember(todo.text, todo.spoiler, isMasked) { todo.displayText(revealed = !isMasked) }
+    val link = remember(visibleText, isMasked) { if (isMasked) null else Links.firstUrl(visibleText) }
     val items = remember(todo.steps) { todo.checklistItems }
     val progress = remember(todo.steps) { todo.stepsProgress }
     val validLinks = remember(todo.counters, countersById) {
@@ -2028,12 +2042,14 @@ private fun BubbleTodoRow(
                         )
                         .padding(horizontal = 2.dp, vertical = 8.dp),
                 ) {
-                    Text(
-                        todo.displayText(revealed = !isMasked),
+                    LinkableText(
+                        visibleText,
                         style = MaterialTheme.typography.bodyMedium,
                         color = if (isMasked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                         maxLines = if (isExpanded) Int.MAX_VALUE else 2,
                         overflow = TextOverflow.Ellipsis,
+                        enabled = !isMasked,
+                        onOpenUrl = onOpenLink,
                     )
                     val meta = if (!isMasked) listOfNotNull(
                         progress?.let { "$it done" },
@@ -2048,6 +2064,20 @@ private fun BubbleTodoRow(
                             } else MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (link != null) {
+                    IconButton(
+                        onClick = { onOpenLink(link) },
+                        shapes = IconButtonDefaults.shapes(),
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            painterResource(R.drawable.ic_open_in_new),
+                            contentDescription = "Open link",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp),
                         )
                     }
                 }

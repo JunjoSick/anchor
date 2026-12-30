@@ -22,6 +22,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +42,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.AppPrefs
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Reminder
 import dev.junjo.anchor.data.ReminderStore
@@ -59,24 +61,33 @@ class ReminderAlarmActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val id = intent.getStringExtra(Reminders.EXTRA_ID)
         val reminder = id?.let { ReminderStore.find(it) }
+        val goal = intent.getStringExtra(Reminders.EXTRA_GOAL)
+        val link = Links.firstUrl(reminder?.text)
+
+        fun send(action: String, extras: Intent.() -> Unit = {}) {
+            val remId = reminder?.id ?: return
+            sendBroadcast(
+                Intent(this, ReminderReceiver::class.java)
+                    .setAction(action)
+                    .putExtra(Reminders.EXTRA_ID, remId)
+                    .apply { if (goal != null) putExtra(Reminders.EXTRA_GOAL, goal) }
+                    .apply(extras),
+            )
+            finish()
+        }
+
+        if (reminder != null && intent.getBooleanExtra(Reminders.EXTRA_OPEN_LINK, false) && link != null) {
+            send(Reminders.ACTION_DISMISS)
+            Links.open(this, link)
+            return
+        }
+
         // Opened late (e.g. from an old notification) for a reminder that's already been answered.
         if (reminder == null || !Reminders.isShowing(this, reminder.id)) {
             finish()
             return
         }
         Reminders.markRinging(reminder.id)
-        val goal = intent.getStringExtra(Reminders.EXTRA_GOAL)
-
-        fun send(action: String, extras: Intent.() -> Unit = {}) {
-            sendBroadcast(
-                Intent(this, ReminderReceiver::class.java)
-                    .setAction(action)
-                    .putExtra(Reminders.EXTRA_ID, reminder.id)
-                    .apply { if (goal != null) putExtra(Reminders.EXTRA_GOAL, goal) }
-                    .apply(extras),
-            )
-            finish()
-        }
 
         enableEdgeToEdge()
         val defaultSnooze = AppPrefs.snoozeMinutes(this)
@@ -89,8 +100,13 @@ class ReminderAlarmActivity : ComponentActivity() {
                     text = reminder.text,
                     about = if (goal != null) "Added to the top of your list" else reminder.daysText,
                     dismissLabel = if (goal != null) "Got it · On my list" else "OK",
+                    hasLink = link != null,
                     defaultSnoozeMinutes = defaultSnooze,
                     onDismiss = { send(Reminders.ACTION_DISMISS) },
+                    onOpenLink = {
+                        send(Reminders.ACTION_DISMISS)
+                        link?.let { Links.open(this@ReminderAlarmActivity, it) }
+                    },
                     onSnoozeMinutes = { mins ->
                         send(Reminders.ACTION_SNOOZE) { putExtra(Reminders.EXTRA_SNOOZE_MINUTES, mins) }
                     },
@@ -109,8 +125,10 @@ private fun ReminderAlarmScreen(
     text: String,
     about: String,
     dismissLabel: String,
+    hasLink: Boolean,
     defaultSnoozeMinutes: Int,
     onDismiss: () -> Unit,
+    onOpenLink: () -> Unit,
     onSnoozeMinutes: (Int) -> Unit,
     onSnoozeAt: (Long) -> Unit,
 ) {
@@ -152,6 +170,17 @@ private fun ReminderAlarmScreen(
             Spacer(Modifier.height(48.dp))
             Button(onClick = onDismiss, shapes = ButtonDefaults.shapes(), modifier = big, contentPadding = bigPadding) {
                 Text(dismissLabel, style = bigText)
+            }
+            if (hasLink) {
+                Spacer(Modifier.height(12.dp))
+                FilledTonalButton(
+                    onClick = onOpenLink,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                ) {
+                    Icon(painterResource(R.drawable.ic_open_in_new), null, modifier = Modifier.size(20.dp))
+                    Text("Open link", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(start = 8.dp))
+                }
             }
             Spacer(Modifier.height(16.dp))
             OutlinedButton(

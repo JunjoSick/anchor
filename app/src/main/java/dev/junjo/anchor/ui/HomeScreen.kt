@@ -75,16 +75,17 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -97,6 +98,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.junjo.anchor.AppPrefs
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.QuickAddActivity
 import dev.junjo.anchor.R
 import dev.junjo.anchor.anchor.AnchorPhase
@@ -139,7 +141,6 @@ import dev.junjo.anchor.overlay.FloatingGoals
 import dev.junjo.anchor.reminders.Reminders
 import dev.junjo.anchor.timer.FocusTimer
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
@@ -346,6 +347,9 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
     var sortDraggedId by remember { mutableStateOf<String?>(null) }
     var sortDragOffsetY by remember { mutableFloatStateOf(0f) }
     val isSorting by rememberUpdatedState(sortMode)
+    val latestSortList by rememberUpdatedState(sortList)
+    val latestRankedIds by rememberUpdatedState(rankedIds)
+    val density = LocalDensity.current
 
     fun enterSort() {
         if (current.size <= 1) return
@@ -408,108 +412,172 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
         }
     }
 
-    fun checkNormalDragSwap(id: String) {
-        val local = dragOrder ?: return
+    fun checkNormalDragSwap(id: String): Float {
+        val local = dragOrder ?: return 0f
         val layout = listState.layoutInfo
-        val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: return
-        val idx = local.indexOfFirst { it.id == id }
-        if (idx < 0) return
-        val spacing = layout.mainAxisItemSpacing
-        val draggedCenter = draggedInfo.offset + dragOffsetY + draggedInfo.size / 2f
-
-        val nextIdx = (idx + 1).takeIf { it < local.size }
-        val prevIdx = (idx - 1).takeIf { it >= 0 }
-        val nextInfo = nextIdx?.let { ni -> layout.visibleItemsInfo.firstOrNull { it.key == local[ni].id } }
-        val prevInfo = prevIdx?.let { pi -> layout.visibleItemsInfo.firstOrNull { it.key == local[pi].id } }
-
-        if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
-            dragOrder = local.toMutableList().apply { add(nextIdx, removeAt(idx)) }
-            dragOffsetY -= (nextInfo.size + spacing)
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        } else if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
-            dragOrder = local.toMutableList().apply { add(prevIdx, removeAt(idx)) }
-            dragOffsetY += (prevInfo.size + spacing)
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        val visible = layout.visibleItemsInfo.mapNotNull { item ->
+            val key = item.key as? String ?: return@mapNotNull null
+            DragItemLayout(key = key, listIndex = item.index, offset = item.offset, size = item.size)
         }
+        val step = computeDragSwap(
+            localIds = local.map { it.id },
+            draggedId = id,
+            dragOffsetY = dragOffsetY,
+            visibleItems = visible,
+            spacing = layout.mainAxisItemSpacing,
+            firstVisibleItemIndex = listState.firstVisibleItemIndex,
+        ) ?: return 0f
+        val idx = local.indexOfFirst { it.id == id }
+        if (idx < 0) return 0f
+        val firstIdx = listState.firstVisibleItemIndex
+        val firstOff = listState.firstVisibleItemScrollOffset
+        dragOrder = local.toMutableList().apply { add(step.targetIndex, removeAt(idx)) }
+        dragOffsetY += step.offsetDelta
+        if (step.touchesFirstVisible) listState.requestScrollToItem(firstIdx, firstOff)
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        return step.offsetDelta
     }
 
-    fun checkSortSwap(id: String) {
+    fun checkSortSwap(id: String): Float {
         val local = sortList
         val layout = listState.layoutInfo
-        val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: return
-        val idx = local.indexOfFirst { it.id == id }
-        if (idx < 0) return
-        val spacing = layout.mainAxisItemSpacing
-        val draggedCenter = draggedInfo.offset + sortDragOffsetY + draggedInfo.size / 2f
-
-        val nextIdx = (idx + 1).takeIf { it < local.size }
-        val prevIdx = (idx - 1).takeIf { it >= 0 }
-        val nextInfo = nextIdx?.let { ni -> layout.visibleItemsInfo.firstOrNull { it.key == local[ni].id } }
-        val prevInfo = prevIdx?.let { pi -> layout.visibleItemsInfo.firstOrNull { it.key == local[pi].id } }
-
-        if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
-            sortList = local.toMutableList().apply { add(nextIdx, removeAt(idx)) }
-            sortDragOffsetY -= (nextInfo.size + spacing)
-            sortTouchedIds = sortTouchedIds + id
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        } else if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
-            sortList = local.toMutableList().apply { add(prevIdx, removeAt(idx)) }
-            sortDragOffsetY += (prevInfo.size + spacing)
-            sortTouchedIds = sortTouchedIds + id
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        val visible = layout.visibleItemsInfo.mapNotNull { item ->
+            val key = item.key as? String ?: return@mapNotNull null
+            DragItemLayout(key = key, listIndex = item.index, offset = item.offset, size = item.size)
         }
+        val step = computeDragSwap(
+            localIds = local.map { it.id },
+            draggedId = id,
+            dragOffsetY = sortDragOffsetY,
+            visibleItems = visible,
+            spacing = layout.mainAxisItemSpacing,
+            firstVisibleItemIndex = listState.firstVisibleItemIndex,
+        ) ?: return 0f
+        val idx = local.indexOfFirst { it.id == id }
+        if (idx < 0) return 0f
+        val firstIdx = listState.firstVisibleItemIndex
+        val firstOff = listState.firstVisibleItemScrollOffset
+        sortList = local.toMutableList().apply { add(step.targetIndex, removeAt(idx)) }
+        sortDragOffsetY += step.offsetDelta
+        sortTouchedIds = sortTouchedIds + id
+        if (step.touchesFirstVisible) listState.requestScrollToItem(firstIdx, firstOff)
+        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        return step.offsetDelta
     }
 
-    // Smooth continuous edge auto-scroll while dragging (runs only during an active drag).
+    // Frame-synced proportional edge auto-scroll anchored to visible content edges (right below
+    // the TopAppBar, never requiring dragging over the bar) with viewport-safe clamping.
     LaunchedEffect(draggedId) {
         val id = draggedId ?: return@LaunchedEffect
+        val edgePx = with(density) { 88.dp.toPx() }
+        val minSpeedPx = with(density) { 180.dp.toPx() }
+        val maxSpeedPx = with(density) { 680.dp.toPx() }
+        var lastFrameNanos = 0L
         while (draggedId == id) {
+            val frameNanos = withFrameNanos { it }
+            val dtSec = if (lastFrameNanos == 0L) 1f / 60f else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+            lastFrameNanos = frameNanos
+            val pendingDelta = checkNormalDragSwap(id)
+            val local = dragOrder ?: continue
+            val idx = local.indexOfFirst { it.id == id }
+            if (idx < 0) continue
             val layout = listState.layoutInfo
-            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id }
-            if (draggedInfo != null) {
-                val itemTop = draggedInfo.offset + dragOffsetY
-                val itemBottom = itemTop + draggedInfo.size
-                val edge = 96f
-                val step = when {
-                    itemBottom > layout.viewportEndOffset - edge -> 14f
-                    itemTop < layout.viewportStartOffset + edge -> -14f
+            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: continue
+            val visibleTop = 0f
+            val visibleBottom = (layout.viewportEndOffset - layout.afterContentPadding).toFloat()
+            val itemTop = draggedInfo.offset + dragOffsetY - pendingDelta
+            val itemBottom = itemTop + draggedInfo.size
+            val canScrollUp = idx > 0 || draggedInfo.offset < 0
+            val canScrollDown = idx < local.lastIndex || (draggedInfo.offset + draggedInfo.size) > visibleBottom
+            val speed = computeAutoScrollPxPerSec(
+                itemTop = itemTop,
+                itemBottom = itemBottom,
+                visibleTop = visibleTop,
+                visibleBottom = visibleBottom,
+                edgePx = edgePx,
+                minSpeedPxPerSec = minSpeedPx,
+                maxSpeedPxPerSec = maxSpeedPx,
+                canScrollUp = canScrollUp,
+                canScrollDown = canScrollDown,
+            )
+            if (speed != 0f) {
+                val rawStep = speed * dtSec
+                val safeStep = when {
+                    rawStep < 0f -> {
+                        val room = (layout.viewportEndOffset - draggedInfo.offset - 8).coerceAtLeast(0).toFloat()
+                        -minOf(-rawStep, room)
+                    }
+                    rawStep > 0f -> {
+                        val room = (draggedInfo.offset + draggedInfo.size - layout.viewportStartOffset - 8).coerceAtLeast(0).toFloat()
+                        minOf(rawStep, room)
+                    }
                     else -> 0f
                 }
-                if (step != 0f) {
-                    val consumed = listState.scrollBy(step)
+                if (safeStep != 0f) {
+                    val consumed = listState.scrollBy(safeStep)
                     if (consumed != 0f) {
                         dragOffsetY += consumed
                         checkNormalDragSwap(id)
                     }
                 }
             }
-            delay(16L)
         }
     }
 
     LaunchedEffect(sortDraggedId) {
         val id = sortDraggedId ?: return@LaunchedEffect
+        val edgePx = with(density) { 88.dp.toPx() }
+        val minSpeedPx = with(density) { 180.dp.toPx() }
+        val maxSpeedPx = with(density) { 680.dp.toPx() }
+        var lastFrameNanos = 0L
         while (sortDraggedId == id) {
+            val frameNanos = withFrameNanos { it }
+            val dtSec = if (lastFrameNanos == 0L) 1f / 60f else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+            lastFrameNanos = frameNanos
+            val pendingDelta = checkSortSwap(id)
+            val local = sortList
+            val idx = local.indexOfFirst { it.id == id }
+            if (idx < 0) continue
             val layout = listState.layoutInfo
-            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id }
-            if (draggedInfo != null) {
-                val itemTop = draggedInfo.offset + sortDragOffsetY
-                val itemBottom = itemTop + draggedInfo.size
-                val edge = 96f
-                val step = when {
-                    itemBottom > layout.viewportEndOffset - edge -> 14f
-                    itemTop < layout.viewportStartOffset + edge -> -14f
+            val draggedInfo = layout.visibleItemsInfo.firstOrNull { it.key == id } ?: continue
+            val visibleTop = 0f
+            val visibleBottom = (layout.viewportEndOffset - layout.afterContentPadding).toFloat()
+            val itemTop = draggedInfo.offset + sortDragOffsetY - pendingDelta
+            val itemBottom = itemTop + draggedInfo.size
+            val canScrollUp = idx > 0 || draggedInfo.offset < 0
+            val canScrollDown = idx < local.lastIndex || (draggedInfo.offset + draggedInfo.size) > visibleBottom
+            val speed = computeAutoScrollPxPerSec(
+                itemTop = itemTop,
+                itemBottom = itemBottom,
+                visibleTop = visibleTop,
+                visibleBottom = visibleBottom,
+                edgePx = edgePx,
+                minSpeedPxPerSec = minSpeedPx,
+                maxSpeedPxPerSec = maxSpeedPx,
+                canScrollUp = canScrollUp,
+                canScrollDown = canScrollDown,
+            )
+            if (speed != 0f) {
+                val rawStep = speed * dtSec
+                val safeStep = when {
+                    rawStep < 0f -> {
+                        val room = (layout.viewportEndOffset - draggedInfo.offset - 8).coerceAtLeast(0).toFloat()
+                        -minOf(-rawStep, room)
+                    }
+                    rawStep > 0f -> {
+                        val room = (draggedInfo.offset + draggedInfo.size - layout.viewportStartOffset - 8).coerceAtLeast(0).toFloat()
+                        minOf(rawStep, room)
+                    }
                     else -> 0f
                 }
-                if (step != 0f) {
-                    val consumed = listState.scrollBy(step)
+                if (safeStep != 0f) {
+                    val consumed = listState.scrollBy(safeStep)
                     if (consumed != 0f) {
                         sortDragOffsetY += consumed
                         checkSortSwap(id)
                     }
                 }
             }
-            delay(16L)
         }
     }
 
@@ -599,6 +667,52 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
+                // Sort mode: 0 ms right-edge ≡ handle drag kept on the LazyColumn itself so
+                // rapid scrolling or swapping never disposes the active gesture mid-drag.
+                .pointerInput(Unit) {
+                    val handleZonePx = 72.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        if (!isSorting || latestRankedIds.isNotEmpty()) return@awaitEachGesture
+                        if (down.position.x < size.width - handleZonePx) return@awaitEachGesture
+                        val local = latestSortList
+                        if (local.size <= 1) return@awaitEachGesture
+                        val ids = local.map { it.id }.toSet()
+                        val info = listState.layoutInfo
+                        val y = down.position.y.toInt() - info.beforeContentPadding
+                        val hit = info.visibleItemsInfo.firstOrNull { item ->
+                            item.key is String && item.key in ids && y in item.offset..(item.offset + item.size)
+                        } ?: return@awaitEachGesture
+                        down.consume()
+                        val id = hit.key as String
+                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        sortDraggedId = id
+                        sortDragOffsetY = 0f
+                        var lastY = down.position.y
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                val dy = change.position.y - lastY
+                                lastY = change.position.y
+                                if (dy != 0f && sortDraggedId == id) {
+                                    sortDragOffsetY += dy
+                                    checkSortSwap(id)
+                                }
+                                change.consume()
+                            }
+                        } finally {
+                            if (sortDraggedId == id) {
+                                sortDraggedId = null
+                                sortDragOffsetY = 0f
+                            }
+                        }
+                    }
+                }
                 .pointerInput(Unit) {
                     detectDragGesturesAfterLongPress(
                         onDragStart = { startOffset ->
@@ -688,23 +802,6 @@ fun HomeScreen(onOpenReminders: () -> Unit = {}, onOpenNotes: () -> Unit = {}) {
                                 HapticFeedbackConstants.CLOCK_TICK
                             }
                             view.performHapticFeedback(haptic)
-                        },
-                        onHandleDragStart = {
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                            sortDraggedId = todo.id
-                            sortDragOffsetY = 0f
-                        },
-                        onHandleDragDelta = { dy ->
-                            if (sortDraggedId == todo.id) {
-                                sortDragOffsetY += dy
-                                checkSortSwap(todo.id)
-                            }
-                        },
-                        onHandleDragEnd = {
-                            if (sortDraggedId == todo.id) {
-                                sortDraggedId = null
-                                sortDragOffsetY = 0f
-                            }
                         },
                     )
                 }
@@ -1357,7 +1454,10 @@ private fun TodoRow(
     onCycleCounterDelta: (String, Int) -> Unit,
     onRefillCounter: (String) -> Unit,
 ) {
+    val ctx = LocalContext.current
     val masked = todo.isMaskedByDefault && !revealed
+    val visibleText = remember(todo.text, todo.spoiler, masked) { todo.displayText(revealed = !masked) }
+    val link = remember(visibleText, masked) { if (masked) null else Links.firstUrl(visibleText) }
     val routineLabel = remember(todo.reminderId, todo.firedAt, refresh) {
         if (todo.reminderId != null && todo.firedAt != null) sinceLabel(todo.firedAt) else null
     }
@@ -1405,10 +1505,11 @@ private fun TodoRow(
                             bottom = if (hasFooter) 6.dp else if (routineLabel != null) 12.dp else 16.dp,
                         ),
                 ) {
-                    Text(
-                        todo.displayText(revealed = !masked),
+                    LinkableText(
+                        visibleText,
                         style = MaterialTheme.typography.bodyLarge,
                         color = if (masked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                        enabled = !masked,
                     )
                     if (routineLabel != null || (!masked && progress != null) || masked || (!masked && refillCounter != null)) {
                         val overdue = routineLabel?.startsWith("since ") == true
@@ -1437,6 +1538,16 @@ private fun TodoRow(
                             painterResource(R.drawable.ic_visibility_off),
                             contentDescription = "Hide again",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+                if (link != null) {
+                    IconButton(onClick = { Links.open(ctx, link) }, shapes = IconButtonDefaults.shapes()) {
+                        Icon(
+                            painterResource(R.drawable.ic_open_in_new),
+                            contentDescription = "Open link",
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(20.dp),
                         )
                     }
@@ -1553,7 +1664,10 @@ private fun WheneverRow(
     onPeekToggle: () -> Unit,
     onEdit: () -> Unit,
 ) {
+    val ctx = LocalContext.current
     val masked = todo.isMaskedByDefault && !revealed
+    val visibleText = remember(todo.text, todo.spoiler, masked) { todo.displayText(revealed = !masked) }
+    val link = remember(visibleText, masked) { if (masked) null else Links.firstUrl(visibleText) }
     val progress = remember(todo.steps) { todo.stepsProgress }
     Surface(
         shape = shape,
@@ -1585,12 +1699,13 @@ private fun WheneverRow(
                     .clickable { if (masked) onPeekToggle() else onEdit() }
                     .padding(horizontal = 4.dp, vertical = 12.dp),
             ) {
-                Text(
-                    todo.displayText(revealed = !masked),
+                LinkableText(
+                    visibleText,
                     style = MaterialTheme.typography.bodyLarge,
                     color = if (masked) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    enabled = !masked,
                 )
                 val sub = when {
                     masked -> "Tap to reveal"
@@ -1607,6 +1722,16 @@ private fun WheneverRow(
                         painterResource(R.drawable.ic_visibility_off),
                         contentDescription = "Hide again",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (link != null) {
+                IconButton(onClick = { Links.open(ctx, link) }, shapes = IconButtonDefaults.shapes()) {
+                    Icon(
+                        painterResource(R.drawable.ic_open_in_new),
+                        contentDescription = "Open link",
+                        tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -1638,9 +1763,6 @@ private fun SortTodoRow(
     elevated: Boolean,
     modifier: Modifier,
     onTapRank: () -> Unit,
-    onHandleDragStart: () -> Unit,
-    onHandleDragDelta: (Float) -> Unit,
-    onHandleDragEnd: () -> Unit,
 ) {
     val routineLabel = remember(todo.reminderId, todo.firedAt, refresh) {
         if (todo.reminderId != null && todo.firedAt != null) sinceLabel(todo.firedAt) else null
@@ -1652,10 +1774,6 @@ private fun SortTodoRow(
             progress?.let { "$it steps" },
         ).joinToString(" · ").takeIf { it.isNotEmpty() }
     }
-    val onDragStartState by rememberUpdatedState(onHandleDragStart)
-    val onDragDeltaState by rememberUpdatedState(onHandleDragDelta)
-    val onDragEndState by rememberUpdatedState(onHandleDragEnd)
-    var handleCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val containerColor = when {
         elevated -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -1745,40 +1863,7 @@ private fun SortTodoRow(
             }
             if (showHandle) {
                 Box(
-                    Modifier
-                        .size(48.dp)
-                        .onGloballyPositioned { handleCoords = it }
-                        .pointerInput(todo.id) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                down.consume()
-                                var lastY = handleCoords?.takeIf { it.isAttached }?.localToWindow(down.position)?.y
-                                onDragStartState()
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                        if (!change.pressed) {
-                                            change.consume()
-                                            break
-                                        }
-                                        val coords = handleCoords?.takeIf { it.isAttached }
-                                        if (coords != null) {
-                                            val curY = coords.localToWindow(change.position).y
-                                            val prev = lastY
-                                            if (prev != null) {
-                                                val dy = curY - prev
-                                                if (dy != 0f) onDragDeltaState(dy)
-                                            }
-                                            lastY = curY
-                                        }
-                                        change.consume()
-                                    }
-                                } finally {
-                                    onDragEndState()
-                                }
-                            }
-                        },
+                    Modifier.size(48.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
@@ -2048,6 +2133,7 @@ private fun ImminentStrip(
 }
 
 /** Unified Today & Horizon rows below active To-dos: visually subordinate to "things to do shortly". */
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun HomeScheduleRow(
     item: ScheduleItem,
@@ -2056,6 +2142,8 @@ private fun HomeScheduleRow(
     modifier: Modifier,
     onOpen: () -> Unit,
 ) {
+    val ctx = LocalContext.current
+    val link = remember(item.title) { Links.firstUrl(item.title) }
     val rightLabel = when {
         quieter -> item.subtitle.orEmpty()
         item.allDay -> "All day"
@@ -2079,7 +2167,7 @@ private fun HomeScheduleRow(
                 modifier = Modifier.size(17.dp),
             )
             Spacer(Modifier.width(12.dp))
-            Text(
+            LinkableText(
                 item.title,
                 style = if (quieter) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
                 color = if (quieter) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
@@ -2087,6 +2175,20 @@ private fun HomeScheduleRow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (link != null) {
+                IconButton(
+                    onClick = { Links.open(ctx, link) },
+                    shapes = IconButtonDefaults.shapes(),
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        painterResource(R.drawable.ic_open_in_new),
+                        contentDescription = "Open link",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
             if (rightLabel.isNotEmpty()) {
                 Spacer(Modifier.width(12.dp))
                 Text(

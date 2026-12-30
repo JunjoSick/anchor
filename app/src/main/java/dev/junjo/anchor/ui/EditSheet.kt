@@ -45,12 +45,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import dev.junjo.anchor.Links
 import dev.junjo.anchor.R
 import dev.junjo.anchor.data.Checklist
 import dev.junjo.anchor.data.CounterLink
@@ -202,6 +204,7 @@ fun EditSheet(
     onCountersChange: ((List<CounterLink>) -> Unit)? = null,
     extraActions: List<SheetAction> = emptyList(),
 ) {
+    val ctx = LocalContext.current
     var text by rememberSaveable { mutableStateOf(initial) }
     var stepsOn by rememberSaveable { mutableStateOf(!initialSteps.isNullOrBlank()) }
     var steps by rememberSaveable { mutableStateOf(initialSteps.orEmpty()) }
@@ -228,6 +231,7 @@ fun EditSheet(
                 .imePadding()
                 .padding(bottom = 16.dp),
         ) {
+            val textLink = remember(text) { Links.firstUrl(text) }
             TextField(
                 value = text,
                 onValueChange = { text = it },
@@ -245,6 +249,20 @@ fun EditSheet(
                     imeAction = if (multiLine || stepsOn) ImeAction.Default else ImeAction.Done,
                 ),
                 keyboardActions = KeyboardActions(onDone = { onClose(text, resolvedSteps()) }),
+                trailingIcon = if (textLink != null) {
+                    {
+                        IconButton(
+                            onClick = { Links.open(ctx, textLink) },
+                            shapes = IconButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                painterResource(R.drawable.ic_open_in_new),
+                                contentDescription = "Open link",
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                } else null,
             )
 
             if (allowSteps) {
